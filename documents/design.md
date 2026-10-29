@@ -129,7 +129,7 @@ WebGPU 规定每个 pass 起始 viewport=(0,0,w,h)、depthRange=0..1、scissor=�
 
 - 全库唯一 GL 入口 = context_inner::with_gl；一次调用 = claim_and_attach → f → release_one_layer。
 - 同线程重入计层走快路；异线程等待上限 5s，超时 trace 持锁线程后断言。
-- 搬运：make_current / unmake_current（桌面/安卓 EGL）；Web 无 EGL，GL 入口由首个画布面注入。
+- 搬运：绑定/解绑发生在 with_gl 的 claim/release 内（默认形态末层释放时 make_current(None)）；Web 无 EGL，GL 入口由首个画布面注入。Device::make_current/unmake_current 仅为旧集成兼容入口（校验/幂等让出），非常驻绑定。
 - Windows 事实约束：隐窗 DC 属于创建线程；该线程须存活到进程末，否则跨线程重绑被地基拒绝。
 - single_thread feature：锁步与搬运整体退化为零开销。
 

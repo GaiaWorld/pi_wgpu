@@ -113,6 +113,8 @@ SurfaceError：Timeout / Outdated / Lost / OutOfMemory / Other。
 | create_command_encoder(desc) -> CommandEncoder | 仅置守卫，零驱动调用。 |
 | features() / limits() | 读快照。 |
 | reset_state() | 外部 GL 干扰后丢弃镜像并按驱动真态重同步（幂等）。 |
+| make_current() | 兼容面（旧 0.3.x 同名）：一次附着校验后立即归还附着层，不建立跨调用锁持有（single_thread/Web 无释放步，绑定保持当前线程）。 |
+| unmake_current() | 兼容面：幂等让出当前线程附着层；无持有层时为空操作。 |
 | on_uncaptured_error(handler) / push_error_scope(filter) / pop_error_scope().await | 错误通道；缺省未捕获=log 降级（上游默认 panic，差异登记）。 |
 
 ## 8. Queue

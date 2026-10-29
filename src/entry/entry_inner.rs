@@ -1,4 +1,4 @@
-// 设计：pi-wgpu-rebuild
+// 设计：pi-wgpu-rebuild · 上下文兼容：device-current-compat
 //! entry 芯：公开面对应实现的唯一可写处。错误纪律：校验违约=短码断言；运行期不便上递处 log::error!(短码)+降级。
 #![allow(clippy::needless_pass_by_value)]
 use crate::binds::{self, SlotTable};
@@ -1410,6 +1410,18 @@ pub(crate) fn device_limits(_d: &Device) -> Limits {
 pub(crate) fn device_reset_state(d: &Device) {
     let mut st = d._inner.state.lock().unwrap_or_else(|e| e.into_inner());
     crate::state_inner::reset_all(&mut st);
+}
+
+/// 兼容面芯（设计：device-current-compat）：一次附着校验后立即归还附着层——
+/// 不建立跨调用持有；失败口径与 with_gl 同源（附着不可用=断言）。
+pub(crate) fn device_make_current(_d: &Device) {
+    let _ = crate::context::attach();
+}
+
+/// 兼容面芯（设计：device-current-compat）：幂等让出当前线程附着层；
+/// 无持有层时空操作，不销毁上下文本体、不改配置。
+pub(crate) fn device_unmake_current(_d: &Device) {
+    crate::context::let_go();
 }
 
 pub(crate) fn encoder_finish(mut e: CommandEncoder) -> CommandBuffer {

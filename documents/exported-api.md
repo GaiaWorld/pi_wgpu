@@ -80,7 +80,7 @@ request_device（双参，返回 impl Future<Result<(Device, Queue), RequestDevi
 
 ### 3.3 Device
 
-create_buffer、create_texture、create_sampler、create_shader_module、create_bind_group_layout、create_bind_group、create_pipeline_layout、create_render_pipeline、create_command_encoder、features、limits、reset_state、on_uncaptured_error、push_error_scope、pop_error_scope。
+create_buffer、create_texture、create_sampler、create_shader_module、create_bind_group_layout、create_bind_group、create_pipeline_layout、create_render_pipeline、create_command_encoder、features、limits、reset_state、make_current、unmake_current、on_uncaptured_error、push_error_scope、pop_error_scope。
 
 ### 3.4 Queue
 

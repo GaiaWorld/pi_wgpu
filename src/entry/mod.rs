@@ -1,4 +1,4 @@
-// 设计：pi-wgpu-rebuild · 形制对齐改：desc-align-wgpu25
+// 设计：pi-wgpu-rebuild · 形制对齐改：desc-align-wgpu25 · 上下文兼容：device-current-compat
 //! entry · 公开对象面：上层拿到的全部对象与方法。方法体都是一句委托（实现芯或对应模块芯）；
 //! 契约的权威文本住本面注释。失败封闭原则：除三个显式 Result 面（request_device / create_surface /
 //! get_current_texture）外，一切操作要么不失败、要么以断言失败——描述符违约在创建边界一次校验。
@@ -21,7 +21,7 @@ pub struct CreateSurfaceError;
 
 /// 聚合入口。表示=唯一附着槽：GL 上下文的生死随它一体。创建期全部校验/探测完成，
 /// 任一违约=断言且不留残留体。 @public
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Instance {
     pub(crate) _attach: crate::context::AttachmentSlot,
 }
@@ -536,6 +536,18 @@ impl Device {
     /// 幂等面，无失败态。 @public
     pub fn reset_state(&self) {
         crate::entry_inner::device_reset_state(self)
+    }
+    /// 兼容面（旧 0.3.x Device 同名入口）：确认当前线程可附着到 GL 上下文。
+    /// 语义=一次附着校验，返回前归还附着层（single_thread / Web 形态无释放步，绑定保持到该线程，
+    /// 单线程合同下无争用）——不建立跨调用锁持有（与旧式持久绑定差异登记）。
+    /// 失败=附着不可用断言（与 with_gl 同口径）；默认形态无残留持有，可重复调用。 @public
+    pub fn make_current(&self) {
+        crate::entry_inner::device_make_current(self)
+    }
+    /// 兼容面：让出当前线程的附着层（幂等；无持有层时为空操作）。
+    /// 不销毁上下文本体、不改呈现配置；无失败态。 @public
+    pub fn unmake_current(&self) {
+        crate::entry_inner::device_unmake_current(self)
     }
 }
 

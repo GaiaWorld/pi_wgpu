@@ -84,7 +84,16 @@
 | get_capabilities | 支持 | 支持（桌面 4 格式，Web 2 格式） |
 | OffscreenCanvas | 支持 | 构造可达；create_surface 暂拒 |
 
-### 2.6 通道语义
+### 2.6 设备级上下文兼容入口（pi 扩展）
+
+| 项 | wgpu | pi_wgpu |
+|---|---|---|
+| Device::make_current | 无 | 兼容面（旧 0.3.x 同名）：一次附着校验后归还，不持久持有 |
+| Device::unmake_current | 无 | 兼容面：幂等让出当前线程附着层 |
+
+迁移：这两个入口只用于旧集成方的线程移交代码；新代码无需调用（每次驱动调用自行附着）。
+
+### 2.7 通道语义
 
 | 项 | wgpu | pi_wgpu |
 |---|---|---|

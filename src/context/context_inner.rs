@@ -439,6 +439,14 @@ mod tests {
         assert!(generation_now() >= b);
     }
 
+    /// 无附着时让出=幂等空操作（兼容入口的降级路径；不触 GL）。
+    #[test]
+    fn let_go_unattached_noop_test() {
+        let_go_impl();
+        let_go_impl();
+        assert_eq!(HELD.with(|c| c.get()), 0);
+    }
+
     /// GL 状态机全链路（attach 往返+代号推进+探活投影）收拢为单用例：
     /// WGL 隐窗 DC 与附着创建线程同生命周期（诊断坐实），跨测试线程会撞死线程资源——
     /// 实现层合同=创建线程存活期间跨绑全通；跨模块合验在本线程内完成（B1+B2 联合验收）。
@@ -448,6 +456,10 @@ mod tests {
     fn gl_full_chain_test() {
         let first = attach_impl().expect("首次 attach 应成功");
         assert!(first.generation >= 1);
+        assert_eq!(HELD.with(|c| c.get()), 0, "attach 返回即归还附着层");
+        let_go_impl();
+        let_go_impl();
+        assert_eq!(HELD.with(|c| c.get()), 0, "让出幂等");
         let g = gen_bump_impl();
         let second = attach_impl().expect("代号推进后 attach 应成功");
         assert!(second.generation >= g, "代号只增不减");
