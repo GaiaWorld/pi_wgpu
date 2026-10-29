@@ -157,12 +157,6 @@ pub(crate) fn create_surface_impl<'s>(
     
     
     #[cfg(target_arch = "wasm32")]
-    match t {
-        crate::surface::SurfaceTarget::Window(_) => { log::error!("Window"); },
-        crate::surface::SurfaceTarget::Canvas(_) => { log::error!("Canvas"); },
-        crate::surface::SurfaceTarget::OffscreenCanvas(_) => { log::error!("OffscreenCanvas"); },
-    }
-    #[cfg(target_arch = "wasm32")]
     let ok = matches!(
         t,
         crate::surface::SurfaceTarget::Canvas(_)
@@ -1304,10 +1298,10 @@ fn collect_block_bindings(
     crate::context_inner::with_gl(|gl| unsafe {
         let prog = crate::gid::program_from(program.0);
         let mut out: Vec<crate::binds::BlockBinding> = Vec::new();
-        // 界=槽表 UBO 项数（布局↔出码合同：程序块集=表项集，同 (set,binding) 跨阶段
-        // link 合并为一块）——精确界、零越界；ir_keys 名表按记录计数（VS/FS 各一条）≥
-        // 实际块数，旧界因此仍越一发 INVALID_VALUE——产品 trace 实锤，本界归零。
-        for i in 0..table.ubo.len() as u32 {
+        // 界=槽表实际占用的 UBO 项数（布局↔出码合同：程序块集=表项集，同 (set,binding)
+        // 跨阶段 link 合并为一块）；零 UBO 程序不查询块名（对空程序查 index 0=INVALID_VALUE）。
+        let max_blocks = table.ubo.iter().filter(|x| x.is_some()).count() as u32;
+        for i in 0..max_blocks {
             let name = gl.get_active_uniform_block_name(prog, i);
             if name.is_empty() {
                 break;

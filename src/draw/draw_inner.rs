@@ -955,7 +955,10 @@ pub(crate) fn exec_draw(
         "draw str-assert: 区间倒置（instances={ins:?} vertices={v:?}）"
     );
     assert!(p._pipe_set, "draw str-assert: 管线未设");
-    assert!(p._vertex_ready, "draw str-assert: 顶点属性未就绪");
+    assert!(
+        p._vertex_ready || p._vertex.is_empty(),
+        "draw str-assert: 顶点属性未就绪（管线含顶点缓冲但未绑）"
+    );
     if let Some(pc) = p._clear.take() {
         run_pending_clear(p, &pc);
     }
@@ -1003,7 +1006,10 @@ pub(crate) fn exec_draw_idx(
         "draw str-assert: 区间倒置（instances={ins:?} indices={ix:?}）"
     );
     assert!(p._pipe_set, "draw str-assert: 管线未设");
-    assert!(p._vertex_ready, "draw str-assert: 顶点属性未就绪");
+    assert!(
+        p._vertex_ready || p._vertex.is_empty(),
+        "draw str-assert: 顶点属性未就绪（管线含顶点缓冲但未绑）"
+    );
     assert!(p._index_ready, "draw str-assert: 索引未绑");
     if let Some(pc) = p._clear.take() {
         run_pending_clear(p, &pc);

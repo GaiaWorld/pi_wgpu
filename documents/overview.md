@@ -134,7 +134,7 @@ powershell -ExecutionPolicy Bypass -File .\web_case\build.ps1
 python -m http.server 8731 -d web_case
 ~~~
 
-样例：examples/{hello_triangle, textured_quad, clear, alpha_blend, d32_iso, rtt_probe, shadow_cube, upload_probe}；web_case 为浏览器案例包。
+样例：examples/{hello_triangle, textured_quad, clear, alpha_blend, d32_iso, rtt_probe, shadow_cube, upload_probe}；web_case 为浏览器案例包（index.html 混合对账；shader.html 着色器编译：WGSL/GLSL→ES300→管线 link→单帧绘制）。
 
 ## 11. 当前状态与已知缺口
 

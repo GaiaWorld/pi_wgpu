@@ -153,6 +153,8 @@ WebGPU 规定每个 pass 起始 viewport=(0,0,w,h)、depthRange=0..1、scissor=�
 | 二维数组/立方体上传错位 | 面/层路由缺失 | formats::target_of + 视图目标覆盖 + 上传层路由 |
 | 索引缓冲在 Web 上 set_index 恒拒 | 曾在 COPY_WRITE_BUFFER 分配 | 分配/写入均按 usage 走 ELEMENT |
 | 创建纹理时扫 16 槽 bindTexture null | 在 active 业务单元直绑 + 整表刷洗 | 专用 UPLOAD_TEX_UNIT=24，只恢复 active 镜像 |
+| 无顶点缓冲管线 draw 断言 | 前置把「已绑顶点缓冲」当所有管线必需 | 空顶点布局视为就绪（draw / draw_indexed 共用） |
+| 无 UBO 程序建管线报 INVALID_VALUE | 块枚举从 index 0 起查空程序 | 按槽表实际 UBO 项数界定，零项不查 |
 
 ## 14. 诊断口
 

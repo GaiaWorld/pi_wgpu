@@ -1,11 +1,13 @@
-//! pi_wgpu Web/WebGL2 案例：离屏三点数值对账（自动）+ 混合场景画布目检（90 帧自止）。
-//! 用法：build.ps1（wasm-pack build --target web）后静态服务本目录，开 index.html；F12 看 BLEND-VERIFY。
+//! pi_wgpu Web/WebGL2 案例：
+//! - index.html：离屏三点数值对账（自动）+ 混合场景画布目检（90 帧自止）。
+//! - shader.html：WGSL/GLSL 编译 → ES300 → 管线 link → 单帧绘制（F12 看 SHADER-COMPILE / SHADER-RUN）。
+//! 用法：build.ps1（wasm-pack build --target web）后静态服务本目录，按页面选择案例。
 use web_sys::console;
 use pi_wgpu::*;
 use wasm_bindgen::prelude::*;
 #[allow(unused_imports)] // prelude 版差异兜底：dyn_into/unchecked_ref 的 trait 来源
 use wasm_bindgen::JsCast as _;
-use web_sys::{HtmlCanvasElement, Window};
+use web_sys::{Document, HtmlCanvasElement, Window};
 
 /// 直通顶点（坐标系处理归出码侧 ADJUST，见 documents/api.md §8.2-5）。
 const VS: &str = concat!("#version 450\n", "layout(location = 0) in vec2 a_pos;\n",
@@ -18,6 +20,23 @@ const FS_RED: &str = concat!("#version 450\n",
 const FS_BLUE: &str = concat!("#version 450\n",
     "layout(location = 0) out vec4 o_color;\n",
     "void main() { o_color = vec4(0.0, 0.0, 1.0, 0.5); }\n");
+/// 着色器编译案例的 WGSL 源（单模块双入口、无绑定）：覆盖 WGSL→ES300 的编译/link 面。
+const SHADER_WGSL: &str = r#"@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(vi) - 1);
+    let y = select(-1.0, 1.0, (vi & 1u) == 1u);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.20, 0.60, 1.00, 1.0);
+}
+"#;
+/// 编译案例画布宽。
+const SC_W: u32 = 320;
+/// 编译案例画布高。
+const SC_H: u32 = 240;
 /// 离屏 RT 边长。
 const RT: u32 = 64;
 /// 画布尺寸。
@@ -89,6 +108,18 @@ pub fn main() -> Result<(), JsValue> {
     log::set_max_level(log::LevelFilter::Info);
     let win: &'static Window = Box::leak(Box::new(web_sys::window().ok_or_else(|| err("no window"))?));
     let doc = win.document().ok_or_else(|| err("no document"))?;
+    // 页面路由：shader.html 走编译案例；其余走混合演示。
+    if doc.get_element_by_id("shader-screen").is_some() {
+        let r = shader_case(&doc);
+        if let Some(el) = doc.get_element_by_id("shader-status") {
+            el.set_text_content(Some(if r.is_ok() {
+                "SHADER-COMPILE ok / SHADER-RUN ok"
+            } else {
+                "SHADER-COMPILE FAIL（F12 看错误）"
+            }));
+        }
+        return r;
+    }
     let canvas: HtmlCanvasElement = doc
         .get_element_by_id("screen")
         .ok_or_else(|| err("no canvas#screen"))?
@@ -169,6 +200,174 @@ pub fn main() -> Result<(), JsValue> {
     tick(demo, win);
     Ok(())
 }
+/// 着色器编译案例：建 WebGL2 面 → 编译 WGSL 与 GLSL → 建管线（link）→ 单帧绘制。
+/// 失败面：任一步 Err=JS 异常（页面 console 显示）；编译/链接失败由库内短码日志暴露。
+fn shader_case(doc: &Document) -> Result<(), JsValue> {
+    let canvas: HtmlCanvasElement = doc
+        .get_element_by_id("shader-screen")
+        .ok_or_else(|| err("no canvas#shader-screen"))?
+        .dyn_into()
+        .map_err(|_| err("#shader-screen 非 canvas"))?;
+    canvas.set_width(SC_W);
+    canvas.set_height(SC_H);
+    let instance: &'static Instance = Box::leak(Box::new(Instance::new(&InstanceDescriptor {
+        backends: Backends::GL,
+        ..Default::default()
+    })));
+    let surface: Surface<'static> = instance
+        .create_surface(SurfaceTarget::canvas(canvas))
+        .map_err(|_| err("shader create_surface"))?;
+    let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: false,
+        power_preference: PowerPreference::default(),
+    }))
+    .ok_or_else(|| err("shader request_adapter"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &DeviceDescriptor {
+            label: Some("shader_case"),
+            required_features: Features::default(),
+            required_limits: Limits::default(),
+            memory_hints: MemoryHints::default(),
+            trace: Trace::Off,
+        },
+        None,
+    ))
+    .map_err(|_| err("shader request_device"))?;
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let config = SurfaceConfiguration {
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: SC_W,
+        height: SC_H,
+        present_mode: PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: CompositeAlphaMode::PreMultiplied,
+        view_formats: vec![],
+    };
+    surface.configure(&device, &config);
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("shader-layout"),
+        bind_group_layouts: &[],
+        push_constant_ranges: &[],
+    });
+    let wgsl = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("wgsl"),
+        source: ShaderSource::Wgsl(SHADER_WGSL.into()),
+    });
+    let wgsl_pl = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("wgsl"),
+        layout: Some(&layout),
+        vertex: VertexState {
+            module: &wgsl,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(FragmentState {
+            module: &wgsl,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        primitive: PrimitiveState::default(),
+        multiview: None,
+        cache: None,
+    });
+    console::log_1(&"SHADER-COMPILE wgsl ok: vs_main/fs_main → ES300 + pipeline link".into());
+    let gvs = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("glsl-vs"),
+        source: ShaderSource::Glsl {
+            shader: VS.into(),
+            stage: ShaderStage::Vertex,
+            defines: &[],
+        },
+    });
+    let gfs = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("glsl-fs"),
+        source: ShaderSource::Glsl {
+            shader: FS_RED.into(),
+            stage: ShaderStage::Fragment,
+            defines: &[],
+        },
+    });
+    let _glsl_pl = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("glsl"),
+        layout: Some(&layout),
+        vertex: VertexState {
+            module: &gvs,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            buffers: &[VertexBufferLayout {
+                array_stride: 8,
+                step_mode: VertexStepMode::Vertex,
+                attributes: &[VertexAttribute {
+                    format: VertexFormat::Float32x2,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            }],
+        },
+        fragment: Some(FragmentState {
+            module: &gfs,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        primitive: PrimitiveState::default(),
+        multiview: None,
+        cache: None,
+    });
+    console::log_1(&"SHADER-COMPILE glsl ok: main/main → ES300 + pipeline link".into());
+    let frame = surface
+        .get_current_texture()
+        .map_err(|e| err(&format!("shader get_current_texture: {e:?}")))?;
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("shader"),
+    });
+    {
+        let ca = RenderPassColorAttachment {
+            view: frame.view(),
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Clear(Color {
+                    r: 0.05,
+                    g: 0.06,
+                    b: 0.08,
+                    a: 1.0,
+                }),
+                store: StoreOp::Store,
+            },
+        };
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: Some("shader-pass"),
+            color_attachments: &[Some(ca)],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&wgsl_pl);
+        pass.set_viewport(0., 0., SC_W as f32, SC_H as f32, 0., 1.);
+        pass.draw(0..3, 0..1);
+    }
+    queue.submit([enc.finish()]);
+    frame.present();
+    console::log_1(&"SHADER-RUN ok: 单帧绘制完成（画布应为蓝底三角）".into());
+    Ok(())
+}
+
 fn tick(s: &'static mut Demo, win: &'static Window) {
     draw(s);
     s.frames += 1;

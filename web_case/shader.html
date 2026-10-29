@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>pi_wgpu · WebGL 着色器编译案例</title>
+<link rel="icon" href="data:,">
+<style>body{margin:0;background:#1d1f23;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;color:#9aa;font-family:monospace}canvas{border:1px solid #555;background:#000}p{font-size:12px;max-width:640px;text-align:center}a{color:#9cf}</style>
+</head><body>
+<canvas id="shader-screen" width="320" height="240"></canvas>
+<p id="init-status">init…</p>
+<p id="shader-status">running…</p>
+<p>F12 控制台应见 <b>SHADER-COMPILE wgsl ok</b> / <b>SHADER-COMPILE glsl ok</b> / <b>SHADER-RUN ok</b>；画布应为深底蓝色三角。</p>
+<p><a href="index.html">返回混合演示</a></p>
+<script type="module">
+const st = document.getElementById('init-status');
+try {
+  const mod = await import('./pkg/pi_web_case.js');
+  await mod.default();
+  st.textContent = 'init ok';
+} catch (e) {
+  st.textContent = 'init FAIL: ' + e;
+  console.error(e);
+}
+</script>
+</body></html>

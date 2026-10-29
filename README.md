@@ -66,7 +66,7 @@ cargo run --example rtt_probe --features gl
 ~~~bash
 powershell -ExecutionPolicy Bypass -File .\web_case\build.ps1
 python -m http.server 8731 -d web_case
-# 打开 http://localhost:8731
+# index.html：混合对账；shader.html：WGSL/GLSL 编译→ES300→管线 link→单帧绘制
 ~~~
 
 Android：
