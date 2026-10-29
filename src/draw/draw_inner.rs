@@ -188,10 +188,12 @@ pub(crate) fn run_pending_clear(p: &crate::draw::RenderPass<'_>, pc: &PendingCle
         )
     };
     with_gl(|gl| unsafe {
-        #[cfg(not(target_arch = "wasm32"))]
-        let srgb_on = gl.is_enabled(GL_FRAMEBUFFER_SRGB);
+        // ES/WebGL2（含 Android）无 GL_FRAMEBUFFER_SRGB：不查询、不切换（查询=INVALID_ENUM）。
         #[cfg(target_arch = "wasm32")]
-        let srgb_on = false;
+        let es = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let es = gl.version().is_embedded;
+        let srgb_on = !es && gl.is_enabled(GL_FRAMEBUFFER_SRGB);
         gl.color_mask(true, true, true, true);
         gl.depth_mask(true);
         if srgb_on {
@@ -201,10 +203,12 @@ pub(crate) fn run_pending_clear(p: &crate::draw::RenderPass<'_>, pc: &PendingCle
             gl.clear_color(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
         }
         if let Some(v) = pc.depth {
-            #[cfg(not(target_arch = "wasm32"))]
-            gl.clear_depth_f64(v as f64);
-            #[cfg(target_arch = "wasm32")]
-            gl.clear_depth_f32(v as f32);
+            // GLES 只有 glClearDepthf；桌面才有 f64 入口。
+            if es {
+                gl.clear_depth_f32(v as f32);
+            } else {
+                gl.clear_depth_f64(v as f64);
+            }
         }
         if let Some(v) = pc.stencil {
             gl.clear_stencil(v as i32);
@@ -365,10 +369,12 @@ pub(crate) fn exec_begin_impl<'p>(
             )
         };
         unsafe {
-            #[cfg(not(target_arch = "wasm32"))]
-            let srgb_on = gl.is_enabled(GL_FRAMEBUFFER_SRGB);
+            // ES/WebGL2（含 Android）无 GL_FRAMEBUFFER_SRGB：不查询、不切换（查询=INVALID_ENUM）。
             #[cfg(target_arch = "wasm32")]
-            let srgb_on = false;
+            let es = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            let es = gl.version().is_embedded;
+            let srgb_on = !es && gl.is_enabled(GL_FRAMEBUFFER_SRGB);
             // 守卫带进场：残状不参清屏语义。
             gl.disable(GL_SCISSOR_TEST);
             gl.color_mask(true, true, true, true);
@@ -381,12 +387,13 @@ pub(crate) fn exec_begin_impl<'p>(
             }
             if let Some(v) = dep {
                 // 深度清除按形态分口：桌面=glClearDepth(f64) 核心入口（glClearDepthf 为 ES/EXT 名，
-                // 桌面 wgl 取该指针不保证在场=实测静默丢事故，登记）；Web=glClearDepthf(f32) ES 核心
-                // ——_f64 专口在 glow web_sys 后端=合同级 panic（2026-10-27 产品实锤）。
-                #[cfg(not(target_arch = "wasm32"))]
-                gl.clear_depth_f64(v as f64);
-                #[cfg(target_arch = "wasm32")]
-                gl.clear_depth_f32(v as f32);
+                // 桌面 wgl 取该指针不保证在场=实测静默丢事故，登记）；ES/Web（含 Android）=glClearDepthf(f32)
+                // ——_f64 专口在 GLES 无函数、web_sys 后端=合同级 panic（2026-10-27 产品实锤）。
+                if es {
+                    gl.clear_depth_f32(v as f32);
+                } else {
+                    gl.clear_depth_f64(v as f64);
+                }
             }
             if let Some(v) = ste {
                 gl.clear_stencil(v as i32);

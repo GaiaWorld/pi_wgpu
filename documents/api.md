@@ -223,7 +223,7 @@ pub trait UncapturedErrorHandler: Fn(Error) + Send + 'static {}
 |---|---|
 | submit 语义 | v4 起按提交序回放；write_*/copy_* 仍即时。 |
 | Buffer 映射 | 不移植 map_async/get_mapped_range；用 get_sub_data 同步读。 |
-| polygonMode | Web 恒填充；非 Fill 只 warn 一次。 |
+| polygonMode | ES/WebGL2（含 Android）恒填充；非 Fill 只 warn 一次。 |
 | sample_mask | 仅镜像记录，无驱动下发面。 |
 | Clear | CLEAR_SCISSORED 默认开，按裁剪框延后清（非标准）。 |
 | 默认帧缓冲通道 | 不复位 viewport/scissor（无尺寸来源）。 |

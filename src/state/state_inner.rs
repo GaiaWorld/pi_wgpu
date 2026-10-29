@@ -818,32 +818,35 @@ pub(crate) fn set_primitive(
     m.cull_mode = Some(cull);
     m.front_face = Some(front);
     m.polygon_mode = Some(polygon);
-    with_gl(|gl| unsafe {
+    let es = with_gl(|gl| unsafe {
         set_enable(gl, GL_CULL_FACE, cull.is_some());
         if let Some(mode) = cull_mode_to_gl(cull) {
             gl.cull_face(mode);
         }
         gl.front_face(front_face_to_gl(front));
-        // WebGL 无 polygonMode（glow web 对非 FILL 直接 panic）——恒填充，非 Fill 只登记差异。
-        #[cfg(not(target_arch = "wasm32"))]
-        gl.polygon_mode(GL_FRONT_AND_BACK, polygon_to_gl(polygon));
+        // polygonMode 仅桌面 GL 有：ES/WebGL2（含 Android）恒填充，非 Fill 只登记差异。
         #[cfg(target_arch = "wasm32")]
-        {
-            if !matches!(polygon, PolygonMode::Fill) {
-                static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-                if WARNED.set(()).is_ok() {
-                    log::warn!(
-                        "draw: WebGL 不支持非 Fill 多边模式（登记差异，实值 {}）",
-                        polygon_to_gl(polygon)
-                    );
-                }
+        let es = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let es = gl.version().is_embedded;
+        if !es {
+            gl.polygon_mode(GL_FRONT_AND_BACK, polygon_to_gl(polygon));
+        }
+        if es && !matches!(polygon, PolygonMode::Fill) {
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                log::warn!(
+                    "draw: ES/WebGL 不支持非 Fill 多边模式（登记差异，实值 {}）",
+                    polygon_to_gl(polygon)
+                );
             }
         }
         // 驱动新建上下文默认线宽≠1.0；管线固定功能切换时归一（防残留线态画面）。
         gl.line_width(1.0);
+        es
     });
-    // 填充模式属不可回读水位组（剔除/绕序走回读档自纠）。
-    m.water.polygon_mode = Some(polygon_to_gl(polygon));
+    // 填充模式仅桌面 GL 下发；ES 形态水位记 None（无驱动面，flush 跳过）。
+    m.water.polygon_mode = if es { None } else { Some(polygon_to_gl(polygon)) };
 }
 
 /// 深度偏置 set（使能=任一非零；clamp 词汇位无驱动对应=不落地已登记差异）。
@@ -1200,8 +1203,12 @@ pub(crate) fn flush_impl(m: &mut StateMirror) {
             probe(1);
         }
         let poly = m.polygon_mode.map(polygon_to_gl);
-        if m.water.polygon_mode != poly {
-            #[cfg(not(target_arch = "wasm32"))]
+        // polygonMode 仅桌面 GL；ES/WebGL2（含 Android）无此驱动面，不参与水位与下发。
+        #[cfg(target_arch = "wasm32")]
+        let poly_es = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let poly_es = gl.version().is_embedded;
+        if !poly_es && m.water.polygon_mode != poly {
             if let Some(p) = poly {
                 gl.polygon_mode(GL_FRONT_AND_BACK, p);
             }

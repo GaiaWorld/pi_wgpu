@@ -66,7 +66,7 @@ Compute（Pipeline/Pass）、Storage Buffer/Texture、QuerySet/时间戳/遮挡�
 - 所有 Device/Queue 使用须在 Surface::configure 之后（Web 无跨 Surface 上下文）。
 - Web 形态必须先 create_surface（注入 GL 入口）再 request_adapter。
 - 资源销毁遵守三条硬规则（见 overview §5），库不兜底。
-- WebGL2 无 Storage Buffer，统一按 UBO 建模；无 polygonMode；无 base_instance（实例区间起点须 0）。
+- WebGL2 无 Storage Buffer，统一按 UBO 建模；ES/WebGL2（含 Android）无 polygonMode；无 base_instance（实例区间起点须 0）。
 - draw_indexed 的 base_vertex 必须为 0（参数级约束）。
 
 ## 7. 验收矩阵

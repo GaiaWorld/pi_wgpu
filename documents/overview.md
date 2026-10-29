@@ -139,5 +139,5 @@ python -m http.server 8731 -d web_case
 ## 11. 当前状态与已知缺口
 
 - 版本 0.4.1；v4 分支已完成：WebGL2 装配、u64 身份层、描述符对齐 wgpu 25、采样器/UBO 指位、提交序回放、RTT 形状键驻留、组合 VAO、每通道默认态复位、延后子区域清屏。
-- 已知缺口：默认帧缓冲通道不复位 viewport/scissor；CLEAR_SCISSORED 非标准清除语义（默认开）；Web 无 polygonMode；sample_mask 仅镜像记录；多 draw 未合并；Android 真机链路待验；OffscreenCanvas 面未接；Limits 为静态保底表（非逐项真探）。
+- 已知缺口：默认帧缓冲通道不复位 viewport/scissor；CLEAR_SCISSORED 非标准清除语义（默认开）；ES/WebGL2（含 Android）无 polygonMode；sample_mask 仅镜像记录；多 draw 未合并；Android 真机链路待验；OffscreenCanvas 面未接；Limits 为静态保底表（非逐项真探）。
 - documents/ 旧版（v0.3.7）已删除；本套文档按 v4 源码重写。

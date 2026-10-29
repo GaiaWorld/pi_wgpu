@@ -114,7 +114,7 @@ cargo check --lib --target wasm32-unknown-unknown
 
 ## 已知缺口
 
-默认帧缓冲通道不复位 viewport/scissor；CLEAR_SCISSORED 非标准清屏语义（默认开）；Web 无 polygonMode；sample_mask 仅镜像；多颜色目标/存储缓冲/间接绘制不支持；Buffer 映射族不移植（用 get_sub_data）；OffscreenCanvas 建面暂拒；Android 真机待验；Limits 为静态保底表。
+默认帧缓冲通道不复位 viewport/scissor；CLEAR_SCISSORED 非标准清屏语义（默认开）；ES/WebGL2（含 Android）无 polygonMode；sample_mask 仅镜像；多颜色目标/存储缓冲/间接绘制不支持；Buffer 映射族不移植（用 get_sub_data）；OffscreenCanvas 建面暂拒；Android 真机待验；Limits 为静态保底表。
 
 ## 许可证
 

@@ -154,9 +154,9 @@ const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_NEAREST: u32 = 0x2600;
 
 const GL_SCISSOR_TEST: u32 = 0x0C11;
-/// 帧面色空间转换开关——仅桌面 core 可发：WebGL2 不暴露该 cap 枚举（enable/is_enabled 均
+/// 帧面色空间转换开关——仅桌面 core 可发：ES/WebGL2 不暴露该 cap 枚举（enable/is_enabled 均
 /// INVALID_ENUM 污染错误队列），其 sRGB 读写转换由格式语义自动承担，无开关位可对齐亦无需对齐。
-#[cfg(not(target_arch = "wasm32"))]
+/// 常量恒在场（仅作比较/调用入参）；是否真正下发由 `es` 门控。
 const GL_FRAMEBUFFER_SRGB: u32 = 0x8DB9;
 
 /// 上屏 blit 的 FBO 缓存行（键=屏幕纹理名 + 上下文代号；纹理随 configure 重建即换键）。
@@ -228,9 +228,12 @@ fn blit_present(t: &crate::entry::Texture) {
             gl.disable(GL_SCISSOR_TEST);
         }
         // sRGB 帧面：blit 期间的转换行为各驱动不一，统一关掉再恢复（wgpu-hal 同法）。
+        // ES/WebGL2（含 Android）无 GL_FRAMEBUFFER_SRGB：不查询、不切换（查询=INVALID_ENUM）。
+        #[cfg(target_arch = "wasm32")]
+        let es = true;
         #[cfg(not(target_arch = "wasm32"))]
-        let srgb = gl.is_enabled(GL_FRAMEBUFFER_SRGB);
-        #[cfg(not(target_arch = "wasm32"))]
+        let es = gl.version().is_embedded;
+        let srgb = !es && gl.is_enabled(GL_FRAMEBUFFER_SRGB);
         if srgb {
             gl.disable(GL_FRAMEBUFFER_SRGB);
         }
@@ -239,7 +242,6 @@ fn blit_present(t: &crate::entry::Texture) {
         gl.blit_framebuffer(0, h, w, 0, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         gl.bind_framebuffer(GL_READ_FRAMEBUFFER, None);
         gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, None);
-        #[cfg(not(target_arch = "wasm32"))]
         if srgb {
             gl.enable(GL_FRAMEBUFFER_SRGB);
         }

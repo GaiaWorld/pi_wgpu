@@ -62,7 +62,8 @@ WebGPU 规定每个 pass 起始 viewport=(0,0,w,h)、depthRange=0..1、scissor=�
 
 ## 5. 清除语义与守卫带
 
-- 标准路径：LoadOp::Clear 清整张附件、不受裁剪影响。清前临时 disable(SCISSOR_TEST)、color_mask 全开、depth_mask 全开、桌面关 FRAMEBUFFER_SRGB；清后按镜像期望逐位归还。
+- 标准路径：LoadOp::Clear 清整张附件、不受裁剪影响。清前临时 disable(SCISSOR_TEST)、color_mask 全开、depth_mask 全开、桌面非 ES 关 FRAMEBUFFER_SRGB（ES/Web 无此开关）；清后按镜像期望逐位归还。
+- 形态门控：polygonMode / glClearDepth(f64) / FRAMEBUFFER_SRGB 仅桌面 GL 下发；ES（Android/Web）分别降级为恒填充、clearDepthf、无 sRGB 开关（2026-10-28 收口）。
 - **CLEAR_SCISSORED（默认开，暂留实验口）**：清屏推迟到本通道首个 draw（或通道结束），按当时的裁剪框清子区域。由来：上层「每元素一 pass + Clear」时，全附件清除会让同目标内容互相覆盖 → 闪。产品实测按绘制框清后不闪。
   - 这是**非标准语义**，偏离 wgpu「Clear 与裁剪无关」；仅此口子使用，勿外推。
 - 纯深度格式上给 stencil_ops：降级为忽略模板 + 每 label 一次 warn（不刷屏、不崩）。
@@ -138,7 +139,7 @@ WebGPU 规定每个 pass 起始 viewport=(0,0,w,h)、depthRange=0..1、scissor=�
 | 症状 | 根因 | 处理 |
 |---|---|---|
 | 每帧 INVALID_ENUM、帧率跌到个位数 | 用 getParameter 查能力开关 | 改 isEnabled |
-| Polygon mode other than FILL panic | polygon 常量错位（Fill→LINE） | 修正映射；Web 不下发 polygonMode |
+| Polygon mode other than FILL panic | polygon 常量错位（Fill→LINE） | 修正映射；ES/Web（含 Android）不下发 polygonMode |
 | 清屏 INVALID_VALUE | scissor(0,0,i32::MAX,i32::MAX) Web f32 越界 | 删除该调用 |
 | location is not from associated program | 程序未绑时 uniform1i | 指位随建管线（程序持久态）下发 |
 | useProgram / bindTexture 每秒双发 | 直发路未回写水位 | 直发后同步 water |
