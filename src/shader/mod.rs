@@ -94,6 +94,16 @@ pub(crate) fn reflection_register(
 ) -> Result<(), ShaderErr> {
     crate::shader_inner::register_impl(module, layout, blob)
 }
+/// 单段出码结果：GLSL 文本 + naga 回传的 uniform block 名 -> (group,binding)。
+/// 块名由 naga 后端实际生成，避免再用类型名/后缀规则反推。 @internal
+#[derive(Debug)]
+pub(crate) struct EmittedStage {
+    /// 该段的 GLSL ES 3.0 文本。
+    pub(crate) code: String,
+    /// 该段使用的 uniform block 名及其绑定键（naga ReflectionInfo.uniforms）。
+    pub(crate) blocks: Vec<(String, (u32, u32))>,
+}
+
 /// 按 (stage,entry_point) 从产物出码一份 GLSL ES 3.0 文本（glsl-out；binding_map 按当前布局槽表定位）。
 /// entry_point=None=该 stage 唯一入口自动选；缺失或歧义=Err(NoEntry)。
 /// 未命中入口=Err(NoEntry)；槽缺=Err(SlotMissing)；出码失败=Err(Emit)。 @internal
@@ -107,6 +117,15 @@ pub(crate) fn emit_stage(
     entry_point: Option<&str>,
     slots: &crate::binds::SlotTable,
 ) -> Result<String, ShaderErr> {
+    emit_stage_with_blocks(blob, stage, entry_point, slots).map(|e| e.code)
+}
+/// 出码并带回该段 uniform block 名表（供 collect_block_bindings 精确映射）。 @internal
+pub(crate) fn emit_stage_with_blocks(
+    blob: &CompiledEs300,
+    stage: naga::ShaderStage,
+    entry_point: Option<&str>,
+    slots: &crate::binds::SlotTable,
+) -> Result<EmittedStage, ShaderErr> {
     crate::shader_inner::emit_stage_impl(blob, stage, entry_point, slots)
 }
 /// 取「会长成 GLSL 组合采样入口」的 (group,binding) 集（供程序侧指位定位）。

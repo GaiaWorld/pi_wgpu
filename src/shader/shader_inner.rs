@@ -8,7 +8,7 @@ use naga::AddressSpace;
 
 use crate::binds::SlotTable;
 use crate::entry::{PipelineLayout, ShaderModule};
-use crate::shader::{BindingKind, CompiledEs300, RefEntry, ReflectionTable, ShaderErr, ShaderIr};
+use crate::shader::{BindingKind, CompiledEs300, EmittedStage, RefEntry, ReflectionTable, ShaderErr, ShaderIr};
 use crate::types::{Label, ShaderSource};
 
 /// 槽键打包（与 binds 同式：set 高 16 位/binding 低 16 位）。
@@ -299,7 +299,7 @@ pub(crate) fn emit_stage_impl(
     stage: naga::ShaderStage,
     entry_point: Option<&str>,
     slots: &SlotTable,
-) -> Result<String, ShaderErr> {
+) -> Result<EmittedStage, ShaderErr> {
     let (ir, name) = pick_entry(b, stage, entry_point).ok_or_else(|| {
         log::error!(
             "shader {:?} stage={stage:?} entry_point={entry_point:?}",
@@ -345,17 +345,32 @@ pub(crate) fn emit_stage_impl(
     };
     let policies = naga::proc::BoundsCheckPolicies::default();
     let mut out = String::new();
-    let mut writer =
-        naga::back::glsl::Writer::new(&mut out, &ir.module, &ir.info, &options, &popts, policies)
-            .map_err(|e| {
-            log::error!("shader {:?} init: {e:?}", ShaderErr::Emit);
+    let reflection = {
+        let mut writer =
+            naga::back::glsl::Writer::new(&mut out, &ir.module, &ir.info, &options, &popts, policies)
+                .map_err(|e| {
+                log::error!("shader {:?} init: {e:?}", ShaderErr::Emit);
+                ShaderErr::Emit
+            })?;
+        writer.write().map_err(|e| {
+            log::error!("shader {:?}: {e:?}", ShaderErr::Emit);
             ShaderErr::Emit
-        })?;
-    writer.write().map_err(|e| {
-        log::error!("shader {:?}: {e:?}", ShaderErr::Emit);
-        ShaderErr::Emit
-    })?;
-    Ok(out)
+        })?
+    };
+    // naga 回传的 uniforms 表键=GlobalVariable，值=该段实际生成的 GLSL 名
+    //（uniform block 即块名）。只收 Uniform 域，纹理/采样器另有配对表。
+    let blocks = reflection
+        .uniforms
+        .into_iter()
+        .filter_map(|(handle, name)| {
+            let gv = &ir.module.global_variables[handle];
+            match (gv.space, gv.binding) {
+                (AddressSpace::Uniform, Some(rb)) => Some((name, (rb.group, rb.binding))),
+                _ => None,
+            }
+        })
+        .collect();
+    Ok(EmittedStage { code: out, blocks })
 }
 
 #[cfg(test)]

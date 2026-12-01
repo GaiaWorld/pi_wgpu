@@ -82,11 +82,14 @@ WebGPU 规定每个 pass 起始 viewport=(0,0,w,h)、depthRange=0..1、scissor=�
 
 ## 7. 组合 VAO：一次整备，draw 只绑不重下
 
-- 键 = 布局哈希 × 按槽号升序的 (缓冲名, 偏移 + 实例 base×stride)。
-- 首次整备 pointer/enable/divisor（整型格式走 vertex_attrib_pointer_i32）；此后同组合只 bindVertexArray。
-- 索引绑定写进 VAO（ELEMENT_ARRAY_BUFFER 是 VAO 状态）；键里含索引缓冲名，变了才重绑。
-- 容量 256；超限按 LRU 淘汰（目标 7/8 水位，本帧使用过的不淘汰）；草稿键（每布局一具）不计容量；淘汰时真删并整清组合表。
-- 为什么有效：实例槽偏移逐批变化时，旧实现每 draw 重下十余条 vertexAttribPointer。
+- 键 = 布局哈希 × 非实例槽 (槽号, 缓冲名, 偏移)；实例槽 (槽号, 缓冲名, 偏移 + base×stride) 单独组成实例签名。只收当前管线布局内的槽，跨管线残留槽不入键。
+- 实例签名变（base / 实例切片 / 实例缓冲）→只重下实例槽 pointer；实例槽集合增删才重下 enable/divisor 并先清旧使能。静态槽保持，实例变化不扩组合表。草稿 VAO 靠 (组合签名, 实例签名, 槽集合) 判断能否复用。
+- 首次整备 pointer/enable/divisor（整型格式走 vertex_attrib_pointer_i32）；此后同组合同实例签名只 bindVertexArray。
+- 索引绑定写进 VAO（ELEMENT_ARRAY_BUFFER 是 VAO 状态）；elem 缓冲名变了才重绑，不参与组合键。
+- 容量 256 起；native 未命中且未到硬上限 4096 时按需翻倍，wasm 硬上限=256（保持既有 WebGL 行为不变）；仅硬上限满才按 LRU 淘汰（目标 7/8 水位，本帧使用过的不淘汰）；草稿键（每布局一具）不计容量；淘汰时真删并整清组合表。
+- 移动端一帧批次数常远超 256：旧定值上限会让第 257 个起全部退草稿、每 draw 重下各槽属性；按需扩容后稳态批次全部命中，只在真正超过 4096 时才降级。
+- 帧末仅在有草稿降级或整备多于命中（键漂移）时输出 draws/hit/new/setup/scratch 一行，正常帧静默；扩容单独告警一次。
+- 为什么有效：实例槽逐批变化时，旧实现每 draw 重下全部槽的 vertexAttribPointer；现在只重下实例槽，静态槽零下发，实例 base/切片变化也不扩组合表。
 
 ## 8. 绑定：三族槽位 + 管线自持
 

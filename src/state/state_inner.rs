@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use once_cell::sync::Lazy;
-use pi_hash::XHashSet;
+use pi_hash::{XHashMap, XHashSet};
 
 use glow::HasContext;
 
@@ -149,6 +149,183 @@ static FRAME: AtomicU32 = AtomicU32::new(0);
 /// 只在非零时于帧边界打一行 warn——用来定位「谁在每帧重建资源」。
 static CHURN: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 
+/// 纹理统计键：格式 + 尺寸 + 层数 + mip + 采样数 + 用途分类。
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TexStatKey {
+    format: String,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mips: u32,
+    samples: u32,
+    render_target: bool,
+    depth: bool,
+}
+
+/// 同键纹理的存活数量与估算字节数。
+#[derive(Clone, Default)]
+struct TexStat {
+    count: u64,
+    bytes: u64,
+}
+
+/// 纹理存活统计：按驱动名追踪，删除清账时回收。
+#[derive(Default)]
+struct TexStats {
+    live: XHashMap<(u32, u64), (TexStatKey, u64)>,
+    agg: XHashMap<TexStatKey, TexStat>,
+    created_total: u64,
+    deleted_total: u64,
+    live_bytes: u64,
+    live_rt: u64,
+    live_depth: u64,
+}
+
+/// 纹理统计全局表（创建/删除/帧边界共用）。
+static TEX_STATS: Lazy<Mutex<TexStats>> = Lazy::new(|| Mutex::new(TexStats::default()));
+
+/// 估算纹理总字节数：按 mip 链、层数、采样数累加块数。
+fn texture_bytes(
+    width: u32,
+    height: u32,
+    layers: u32,
+    mips: u32,
+    samples: u32,
+    block: (u32, u32),
+    block_bytes: u32,
+) -> u64 {
+    let bw = block.0.max(1) as u64;
+    let bh = block.1.max(1) as u64;
+    let mut total = 0u64;
+    for lvl in 0..mips {
+        let w = (width >> lvl).max(1) as u64;
+        let h = (height >> lvl).max(1) as u64;
+        let blocks_w = (w + bw - 1) / bw;
+        let blocks_h = (h + bh - 1) / bh;
+        total += blocks_w * blocks_h * layers as u64 * block_bytes as u64 * samples as u64;
+    }
+    total
+}
+
+/// 纹理创建登记：记录描述、估算字节数并累计创建数。
+pub(crate) fn note_texture_created(
+    generation: u32,
+    name: u64,
+    format: crate::types::TextureFormat,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mips: u32,
+    samples: u32,
+    block: (u32, u32),
+    block_bytes: u32,
+    render_target: bool,
+    depth: bool,
+) {
+    let bytes = texture_bytes(width, height, layers, mips, samples, block, block_bytes);
+    let key = TexStatKey {
+        format: format!("{format:?}"),
+        width,
+        height,
+        layers,
+        mips,
+        samples,
+        render_target,
+        depth,
+    };
+    let mut s = TEX_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    s.created_total += 1;
+    s.live_bytes += bytes;
+    if render_target {
+        s.live_rt += 1;
+    }
+    if depth {
+        s.live_depth += 1;
+    }
+    s.live.insert((generation, name), (key.clone(), bytes));
+    let e = s.agg.entry(key).or_default();
+    e.count += 1;
+    e.bytes += bytes;
+}
+
+/// 纹理删除登记：按驱动名回收存活项，更新分类计数与累计删除数。
+pub(crate) fn note_texture_deleted(generation: u32, name: u64) {
+    let mut s = TEX_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((key, bytes)) = s.live.remove(&(generation, name)) else {
+        return;
+    };
+    s.deleted_total += 1;
+    s.live_bytes = s.live_bytes.saturating_sub(bytes);
+    if key.render_target {
+        s.live_rt = s.live_rt.saturating_sub(1);
+    }
+    if key.depth {
+        s.live_depth = s.live_depth.saturating_sub(1);
+    }
+    let remove = if let Some(e) = s.agg.get_mut(&key) {
+        e.count = e.count.saturating_sub(1);
+        e.bytes = e.bytes.saturating_sub(bytes);
+        e.count == 0
+    } else {
+        false
+    };
+    if remove {
+        s.agg.remove(&key);
+    }
+}
+
+/// 上下文失效：旧驱动名的统计全部作废。
+pub(crate) fn clear_texture_stats() {
+    *TEX_STATS.lock().unwrap_or_else(|e| e.into_inner()) = TexStats::default();
+}
+
+/// 帧边界打印存活纹理统计与按字节数排序的 Top8。
+fn log_texture_stats() {
+    let (summary, top) = {
+        let s = TEX_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut top: Vec<(String, u64, u64)> = s
+            .agg
+            .iter()
+            .map(|(key, stat)| {
+                (
+                    format!(
+                        "fmt={} {}x{} layers={} mips={} samples={} rt={} depth={}",
+                        key.format,
+                        key.width,
+                        key.height,
+                        key.layers,
+                        key.mips,
+                        key.samples,
+                        key.render_target,
+                        key.depth,
+                    ),
+                    stat.count,
+                    stat.bytes,
+                )
+            })
+            .collect();
+        top.sort_by(|a, b| b.2.cmp(&a.2));
+        top.truncate(8);
+        (
+            format!(
+                "live={} bytes={} ({} MB) rt={} depth={} created_total={} deleted_total={}",
+                s.live.len(),
+                s.live_bytes,
+                s.live_bytes / 1024 / 1024,
+                s.live_rt,
+                s.live_depth,
+                s.created_total,
+                s.deleted_total,
+            ),
+            top,
+        )
+    };
+    log::warn!("tex stats {summary}");
+    for (desc, count, bytes) in top {
+        log::warn!("tex stats top {desc} count={count} bytes={bytes}");
+    }
+}
+
 /// churn 计数自增（0=configure / 1=tex_new / 2=tex_del）。
 pub(crate) fn churn_add(slot: usize) {
     if let Some(a) = CHURN.get(slot) {
@@ -164,7 +341,11 @@ pub(crate) fn bump_frame() {
     if cfg != 0 || tnew != 0 || tdel != 0 {
         log::warn!("frame churn configure={cfg} tex_new={tnew} tex_del={tdel}");
     }
+    if tnew != 0 || tdel != 0 {
+        log_texture_stats();
+    }
     FRAME.fetch_add(1, Ordering::Relaxed);
+    crate::draw_inner::combo_frame_end();
 }
 
 /// 当前帧号（回读帧门比较用）。

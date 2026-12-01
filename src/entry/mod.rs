@@ -190,7 +190,7 @@ impl PartialEq for Buffer {
         }
     }
 }
-/// 一对一直建的 GL 纹理。句柄契约同 Buffer：末引用 Drop 才删驱动资源、死句柄使用=错误码。
+/// 一对一直建的 GL 纹理。句柄契约同 Buffer：末引用 Drop 入延迟删除队列、死句柄使用=错误码。
 /// 目标/维度/层数创建期定格（决定 upload 写路径与视图相容性）。 @public
 #[derive(Debug, Clone)]
 pub struct Texture {
@@ -235,7 +235,7 @@ impl Texture {
     pub fn create_view(&self, desc: &TextureViewDescriptor<'_>) -> TextureView {
         crate::entry_inner::create_view_impl(self, desc)
     }
-    /// 尽早释放驱动侧资源（上游同义：即刻物理删除+死名登记；余借用方使用=句柄错误码，不崩）。 @public
+    /// 标记死亡并入延迟删除队列（下一渲染线程清账点物理删除；余借用方使用=句柄错误码，不崩）。 @public
     pub fn destroy(&self) {
         crate::entry_inner::texture_destroy_impl(self)
     }

@@ -223,6 +223,8 @@ fn blit_present(t: &crate::entry::Texture) {
     let fbo = ensure_present_fbo(name.0, t._target);
     let fb = crate::gid::framebuffer_from(fbo);
     crate::context_inner::with_gl(|gl| unsafe {
+        // 上屏 blit 不受管线状态影响，但部分驱动会沿用 color mask；老实现同样先全开。
+        gl.color_mask(true, true, true, true);
         let scissor = gl.is_enabled(GL_SCISSOR_TEST);
         if scissor {
             gl.disable(GL_SCISSOR_TEST);

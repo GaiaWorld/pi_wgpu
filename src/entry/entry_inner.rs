@@ -598,6 +598,20 @@ pub(crate) fn create_texture_impl(d: &Device, t: &TextureDescriptor<'_>) -> Text
         }
         gl.active_texture(GL_TEXTURE0_BASE + keep_active);
     });
+    crate::state_inner::note_texture_created(
+        h.inner.generation,
+        name.0,
+        t.format,
+        t.size.width,
+        t.size.height,
+        layers,
+        t.mip_level_count,
+        t.sample_count,
+        params.block,
+        params.block_bytes,
+        t.usage.contains(crate::types::TextureUsages::RENDER_ATTACHMENT),
+        crate::draw_inner::is_depth_format(t.format),
+    );
     Texture {
         _h: h,
         params,
@@ -1069,9 +1083,9 @@ pub(crate) fn create_rp_impl(d: &Device, p: &RenderPipelineDescriptor<'_>) -> Re
         }
         v
     };
-    let (vs, fs) = {
+    let (vs, fs, blocks) = {
         let slots = &own_slots;
-        let vs = shader::emit_stage(
+        let vs = shader::emit_stage_with_blocks(
             &p.vertex.module._compiled,
             naga::ShaderStage::Vertex,
             p.vertex.entry_point,
@@ -1079,7 +1093,7 @@ pub(crate) fn create_rp_impl(d: &Device, p: &RenderPipelineDescriptor<'_>) -> Re
         )
         .unwrap_or_else(|e| panic!("entry 断言: 顶点出码失败 code={e:?} label={:?}", p.label));
         let fs = p.fragment.as_ref().map(|f| {
-            shader::emit_stage(
+            shader::emit_stage_with_blocks(
                 &f.module._compiled,
                 naga::ShaderStage::Fragment,
                 f.entry_point,
@@ -1087,7 +1101,11 @@ pub(crate) fn create_rp_impl(d: &Device, p: &RenderPipelineDescriptor<'_>) -> Re
             )
             .unwrap_or_else(|e| panic!("entry 断言: 片元出码失败 code={e:?} label={:?}", p.label))
         });
-        (vs, fs)
+        let mut blocks = vs.blocks.clone();
+        if let Some(f) = fs.as_ref() {
+            blocks.extend(f.blocks.iter().cloned());
+        }
+        (vs, fs, blocks)
     };
     // 复用键=顶点+片元转译哈希合成（换任一段不得命中旧程序；形制对齐时由单 vertex 键修正为合成键）。
     let hash = {
@@ -1105,8 +1123,8 @@ pub(crate) fn create_rp_impl(d: &Device, p: &RenderPipelineDescriptor<'_>) -> Re
         if prog.refcount.load(std::sync::atomic::Ordering::SeqCst) == 1 {
             link_program(
                 prog.handle.expect("entry 断言: 新程序无句柄"),
-                &vs,
-                fs.as_deref(),
+                &vs.code,
+                fs.as_ref().map(|f| f.code.as_str()),
             );
         }
         prog
@@ -1134,13 +1152,16 @@ pub(crate) fn create_rp_impl(d: &Device, p: &RenderPipelineDescriptor<'_>) -> Re
         }
         targets.sort_unstable();
         targets.dedup();
+        // water.program 的 0 是「当前无程序绑定」哨兵，不是合法 GL 名；
+        // 传进 program_from 会在 gid 的 NonZeroU32 上 panic。
         let keep_program = d
             ._inner
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .water
-            .program;
+            .program
+            .filter(|name| *name != 0);
         collect_sampler_uniforms(
             prog.handle.expect("entry 断言: 新程序无句柄"),
             &own_slots,
@@ -1148,45 +1169,9 @@ pub(crate) fn create_rp_impl(d: &Device, p: &RenderPipelineDescriptor<'_>) -> Re
             keep_program,
         );
     }
-    // IR 侧「类型名+阶段 → (set,binding)」：GL 块名由类型名派生（registry naga 命名），
-    // 用它把块索引反查回绑定点。
-    let mut ir_keys: Vec<(String, (u32, u32))> = Vec::new();
-    for (blob, tag) in core::iter::once((&p.vertex.module._compiled, "Vertex"))
-        .chain(p.fragment.as_ref().map(|f| (&f.module._compiled, "Fragment")))
-    {
-        for ir in blob.modules.iter() {
-            // 复算 naga Namer 的类型名：匿名类型走 "type"/"type_N" 序号（与出码同名）。
-            let mut ty_names: Vec<(naga::Handle<naga::Type>, String)> = Vec::new();
-            let mut anon: u32 = 0;
-            for (h, ty) in ir.module.types.iter() {
-                let nm = match &ty.name {
-                    Some(n) => n.clone(),
-                    None => {
-                        let s = if anon == 0 {
-                            String::from("type")
-                        } else {
-                            format!("type_{anon}")
-                        };
-                        anon += 1;
-                        s
-                    }
-                };
-                ty_names.push((h, nm));
-            }
-            for (_h, gv) in ir.module.global_variables.iter() {
-                if gv.space != naga::AddressSpace::Uniform {
-                    continue;
-                }
-                let Some(rb) = gv.binding else { continue };
-                let Some((_, tn)) = ty_names.iter().find(|(h, _)| *h == gv.ty) else {
-                    continue;
-                };
-                ir_keys.push((format!("{tn}_{tag}"), (rb.group, rb.binding)));
-            }
-        }
-    }
-    // UBO 块指位：ES300 无 `binding=` 限定符，块绑定必须由程序态指定（否则全部停在 0 号）。
-    collect_block_bindings(prog.handle.expect("entry 断言: 新程序无句柄"), &own_slots, &ir_keys);
+    // UBO 块指位：ES300 无 binding= 限定符，块绑定必须由程序态指定（否则全部停在 0 号）。
+    // 块名 -> (group,binding) 取 naga GLSL Writer 回传的 ReflectionInfo，不再按类型名规则反推。
+    collect_block_bindings(prog.handle.expect("entry 断言: 新程序无句柄"), &own_slots, &blocks);
     let vertex: Vec<crate::draw::VertexLayout> = p
         .vertex
         .buffers
@@ -1280,46 +1265,43 @@ fn collect_sampler_uniforms(
             });
         }
         match keep_program {
-            Some(k) => gl.use_program(Some(crate::gid::program_from(k))),
-            None => gl.use_program(None),
+            Some(k) if k != 0 => gl.use_program(Some(crate::gid::program_from(k))),
+            _ => gl.use_program(None),
         }
         out
     })
 }
 
-/// UBO 块 → 驱动侧块指位表：按出码期带回的「(set,binding) → 产物名」名表逐个向程序查块索引，
-/// 绑定点取本管线槽表（与 apply_impl 同源）。ES300 无 `binding=`，块绑定只能经此程序态指定，
+/// UBO 块 → 驱动侧块指位表：按出码期 naga 回传的「产物块名 → (set,binding)」逐块查索引，
+/// 绑定点取本管线槽表（与 apply_impl 同源）。ES300 无 binding=，块绑定只能经此程序态指定，
 /// 否则所有块停在 0 号绑定点（set>0 的材质块读到垃圾）。整体不失败。
 fn collect_block_bindings(
     program: GlHandle,
     table: &crate::binds::SlotTable,
-    ir_keys: &[(String, (u32, u32))],
+    blocks: &[(String, (u32, u32))],
 ) -> Vec<crate::binds::BlockBinding> {
     crate::context_inner::with_gl(|gl| unsafe {
         let prog = crate::gid::program_from(program.0);
         let mut out: Vec<crate::binds::BlockBinding> = Vec::new();
-        // 界=槽表实际占用的 UBO 项数（布局↔出码合同：程序块集=表项集，同 (set,binding)
-        // 跨阶段 link 合并为一块）；零 UBO 程序不查询块名（对空程序查 index 0=INVALID_VALUE）。
-        let max_blocks = table.ubo.iter().filter(|x| x.is_some()).count() as u32;
+        // 不能用槽表 UBO 项数截断：同一 (set,binding) 在 VS/FS 各出一块时
+        // （如 _group_2_binding_0_vs/_fs），程序块数会大于槽数，按槽数截断会漏掉
+        // 排后面的块，导致该阶段块留停在 0 号绑定点。
+        // 也不能查 GL_ACTIVE_UNIFORM_BLOCKS：该 pname 取的是「当前程序」的块数，
+        // 此处 prog 未必是 current，查错程序会把所有块一起漏掉。
+        // 块索引连续（0..active-1），按固定上限枚举并在空名处 break 最稳。
+        let max_blocks = 32u32;
         for i in 0..max_blocks {
             let name = gl.get_active_uniform_block_name(prog, i);
             if name.is_empty() {
                 break;
             }
-            // 两种名形：`_group_G_binding_B_<stage>`（本地 naga）或 `<类型名>_block_<id><Stage>`
-            // （registry naga）。后者按「类型名 + 阶段」回查 IR 的 (set,binding)。
-            let key = parse_group_binding(&name).or_else(|| {
-                let at = name.rfind("_block_")?;
-                let prefix = &name[..at];
-                let tail = &name[at + 7..];
-                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-                let stage = &tail[digits.len()..];
-                let want = format!("{prefix}_{stage}");
-                ir_keys
-                    .iter()
-                    .find(|(k, _)| *k == want)
-                    .map(|(_, v)| *v)
-            });
+            // 块名由 naga GLSL Writer 实际生成，直接按名查表；旧式 _group_G_binding_B 名
+            // 兜底走字符串解析（防止后端未回传的边角块）。
+            let key = blocks
+                .iter()
+                .find(|(n, _)| n == &name)
+                .map(|(_, v)| *v)
+                .or_else(|| parse_group_binding(&name));
             let Some((g, b)) = key else {
                 log::error!("BlockBindingUnparsed index={i} name={name}");
                 continue;

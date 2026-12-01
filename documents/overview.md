@@ -122,7 +122,7 @@ src/
 - 三个显式 Result 面：request_device / create_surface / get_current_texture；其余创建族违约=断言（短码 + label），断言前不发驱动调用。
 - 非 Result 写路径：log::error!(UploadErr 等短码)；debug 不下发、release 留痕后下发（不谎报）。
 - 错误作用域：on_uncaptured_error / push_error_scope / pop_error_scope 已接；缺省未捕获 = log 降级（上游默认 panic，差异登记）。
-- 诊断探针：frame churn configure/tex_new/tex_del、rack 重挂、组合 VAO 表满、测试计数器 probe(0/1/2)。
+- 诊断探针：frame churn configure/tex_new/tex_del、rack 重挂、组合 VAO 扩容/硬上限帧统计、测试计数器 probe(0/1/2)。
 
 ## 10. 验证
 

@@ -102,6 +102,8 @@ static READY: Condvar = Condvar::new();
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 // 本线程持有层数：>0 即同线程重入快路标志；attach/让出计层，归零才真正交还持锁位。
 thread_local! { static HELD: Cell<u32> = const { Cell::new(0) }; }
+// 渲染通道持有层数：begin 首层真正 attach，end 末层真正 release；期间所有 with_gl 只计 HELD 重入。
+thread_local! { static PASS_DEPTH: Cell<u32> = const { Cell::new(0) }; }
 
 /// 异线程争锁的限时等待上限：超时=持锁方违约未让出 → trace 持锁线程后断言（锁合同）。
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -282,6 +284,73 @@ pub(crate) fn with_gl<R>(f: impl FnOnce(&glow::Context) -> R) -> R {
     out
 }
 
+/// 开始一层 render pass 持有：首层真正 attach，后续层只增计数。
+fn begin_pass_hold() {
+    PASS_DEPTH.with(|d| {
+        if d.get() == 0 {
+            claim_and_attach();
+        }
+        d.set(d.get() + 1);
+    });
+}
+
+/// 结束一层 render pass 持有：末层真正 release（沿用 with_gl 的末层解绑语义）。
+fn end_pass_hold() {
+    PASS_DEPTH.with(|d| {
+        let cur = d.get();
+        if cur == 0 {
+            return;
+        }
+        d.set(cur - 1);
+        if cur == 1 {
+            release_one_layer();
+        }
+    });
+}
+
+/// render pass 开始侧的 RAII 持有：成功路径 disarm 后由 end 侧释放；panic 路径随 Drop 释放。
+pub(crate) struct PassHold {
+    /// true=尚未转交给 pass 结束路径。
+    armed: bool,
+}
+
+impl PassHold {
+    /// 取得 pass 持有层。
+    pub(crate) fn acquire() -> Self {
+        begin_pass_hold();
+        Self { armed: true }
+    }
+
+    /// 正常返回时把释放责任交给 pass 结束路径。
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PassHold {
+    fn drop(&mut self) {
+        if self.armed {
+            end_pass_hold();
+        }
+    }
+}
+
+/// render pass 结束侧的 RAII 释放：正常返回与 panic 都保证末层归还。
+pub(crate) struct PassRelease;
+
+impl PassRelease {
+    /// 构造结束守卫（真正释放发生在 Drop）。
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl Drop for PassRelease {
+    fn drop(&mut self) {
+        end_pass_hold();
+    }
+}
+
 /// 借出 GL 入口（仅持有期内调用——全库唯一借出点，两形态字段面 cfg 分叉）。
 fn current_glow() -> &'static glow::Context {
     // SAFETY: 调用点均在 claim_and_attach 之后的持有期内，单持有者协议保证无并发访问。
@@ -414,15 +483,20 @@ pub(crate) fn surface_swap() -> Result<(), SurfaceOpErr> {
         let attached = slot.attached.as_ref().ok_or(SurfaceOpErr::NotAttached)?;
         let surface = attached.surface.as_ref().ok_or(SurfaceOpErr::NoSurface)?;
         attached.instance.swap_buffers(surface);
+        // 换帧边界统一清延迟删除队列：Drop 可在任意线程入队，GL 删除只在此渲染线程发生。
+        crate::objects_inner::drain_dead();
         Ok(())
     })();
     release_one_layer();
     out
 }
 
-/// Web：换帧空操作。
+/// Web：换帧空操作；仍在此清延迟删除队列（WebGL 资源同样只在 owner 线程删）。
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn surface_swap() -> Result<(), SurfaceOpErr> {
+    if web_gl_present() {
+        crate::objects_inner::drain_dead();
+    }
     Ok(())
 }
 

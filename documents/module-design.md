@@ -154,7 +154,7 @@ Surface ──▶ AttachmentSlot + ShareCell 配置/屏幕纹理
 
 1. Buffer/Texture/Sampler：末引用 Drop 即调驱动删除 + note_removed 登记死名。
 2. Program/RBO：全局计数归零即删 + 死名登记。
-3. FBO/VAO：归零**不删**（驻留），ensure 命中同名行直接复用；VAO 另有组合缓存 256 上限 + LRU（本帧使用保护）。
+3. FBO/VAO：归零**不删**（驻留），ensure 命中同名行直接复用；VAO 另有组合缓存（native 256 起按需扩至 4096；wasm 固定 256）+ 硬上限 LRU（本帧使用保护）。
 4. 纹理删除同步摘 ROW_ATT 签名（GL 会从 FBO 自动剥离附件）。
 5. RenderPipeline Drop 释放 program/vao；命令表的持行体在命令销毁时成对 release。
 

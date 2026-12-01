@@ -413,6 +413,9 @@ pub(crate) fn exec_begin_impl<'p>(
             }
         }
     };
+    // 回放期整通道持有上下文：begin 首层 attach，end 末层 release；
+    // 期间 set/flush/draw 的 with_gl 全走 HELD 嵌套快路，不再逐次 make_current。
+    let hold = crate::context_inner::PassHold::acquire();
     // 通道目标：双无宿主=默认帧缓冲；任一宿主=按（色×深×目标）配置键复用 FBO 行。
     let host = ctext.or(dtext);
     let fbo: Option<crate::objects::Reusable> = match host {
@@ -447,10 +450,10 @@ pub(crate) fn exec_begin_impl<'p>(
                     std::sync::atomic::AtomicU32::new(u32::MAX);
                 let fr = crate::state_inner::frame_no();
                 if WARN_ATT.swap(fr, std::sync::atomic::Ordering::Relaxed) != fr {
-                    log::warn!(
-                        "draw: rack 重挂 fk={fk:#x} old={old_att:?} new={cur:?} color_load={}",
-                        mask & GL_COLOR_BUFFER_BIT == 0
-                    );
+                    // log::warn!(
+                    //     "draw: rack 重挂 fk={fk:#x} old={old_att:?} new={cur:?} color_load={}",
+                    //     mask & GL_COLOR_BUFFER_BIT == 0
+                    // );
                 }
             }
             // 通道起始默认态：视口/裁剪按本通道附件尺寸复位（WebGPU 语义，防继承上通道小视口）。
@@ -522,6 +525,8 @@ pub(crate) fn exec_begin_impl<'p>(
         }
     }
     e._opened_pass = true;
+    // 成功建出通道：释放责任交给 exec_end_impl 的 PassRelease。
+    hold.disarm();
     RenderPass {
         _enc: e,
         _vertex: Vec::new(),
@@ -634,28 +639,58 @@ pub(crate) fn exec_set_bind_group(
 
 /// 组合 VAO 的整备状态。
 struct ComboState {
-    /// 属性指针/enable/divisor 已在本文 VAO 上整备完毕（之后同组合复用零下发）。
+    /// 属性指针/enable/divisor 已按 (sig, base) 在本 VAO 上整备完毕。
     settled: bool,
+    /// 最近整备的静态组合签名（键不含任何实例槽信息；草稿 VAO 靠它判断是否同一组合）。
+    sig: u64,
+    /// 最近整备的实例槽签名（槽号/缓冲/偏移+base×stride；变则只重下实例槽）。
+    inst_sig: u64,
+    /// 最近整备的实例槽集合掩码（变则重下 enable/divisor 并清旧使能）。
+    inst_mask: u32,
     /// 本文 VAO 当前绑定的 ELEMENT_ARRAY 缓冲名（None=未绑）。
     elem: Option<u64>,
     /// 最近使用时刻（LRU 淘汰序）。
     last: u64,
     /// 最近使用帧号（本帧用过的条目免淘汰：防「本帧创建→本帧删除」抖动）。
     last_frame: u32,
-    /// 是否草稿（溢出共享 VAO：不参与 LRU、不置整备标记）。
+    /// 是否草稿（溢出共享 VAO：不参与 LRU；靠 sig/base 判断能否复用）。
     scratch: bool,
 }
 
-/// 组合 VAO 状态表：键=布局哈希×按槽号升序的各槽 (槽号,缓冲,偏移+实例 base 移位)。
+/// 组合 VAO 状态表：键=布局哈希×按槽号升序的各槽 (槽号,缓冲,偏移)；实例 base 另存于 ComboState。
 static COMBO: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashMap<u64, ComboState>>> =
     once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// 组合缓存上限（非草稿条目计数；超限按 LRU 真删回收）。
-/// 256 = 桌面/移动兼顾值（VAO 只指驱动侧输入布局，单具开销小；桌面可升 512）。
-const COMBO_CAP: usize = 256;
+/// 组合缓存起始上限（非草稿条目计数）。移动端一帧的批次数常远超 256；
+/// 未命中且未到硬上限时按需翻倍，避免「表一满就退草稿、每 draw 重整备」。
+const COMBO_CAP_MIN: usize = 256;
 
-/// 淘汰目标水位（上限的 7/8）：一次腾出批量空间，降低淘汰触发频率（旧 3/4 会「建满即抖」）。
-const COMBO_TARGET: usize = COMBO_CAP - COMBO_CAP / 8;
+/// 组合缓存硬上限（设备侧 VAO 数量上限；只有场景确有更多组合时才扩容到此）。
+/// 4096 具 VAO 的驱动侧输入布局开销远小于每 draw 重下十余条 vertexAttribPointer。
+/// wasm 保持既有 256 上限，不改动已有 WebGL 行为；native（移动端真机）才按需扩容。
+const COMBO_CAP_MAX: usize = if cfg!(target_arch = "wasm32") {
+    COMBO_CAP_MIN
+} else {
+    4096
+};
+
+/// 当前组合缓存上限（启动=起始值；未命中且可扩容时翻倍）。
+static COMBO_LIMIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(COMBO_CAP_MIN);
+
+/// 已登记的非草稿组合数（与 COMBO 表同步；供无锁快路径判容量）。
+static COMBO_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 帧内组合观测：draw 数 / 命中 / 新建 / 草稿降级 / 属性整备次数（帧末清零并汇报）。
+static COMBO_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMBO_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMBO_NEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMBO_SCRATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMBO_SETUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 上次帧统计上报帧号（草稿路径持续存在时限流，避免诊断日志本身拖帧）。
+static COMBO_REPORT_FRAME: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// 草稿键盐：每布局一具共享 VAO，每次使用都重整备（不做整备标记）。
 const COMBO_SCRATCH_SALT: u64 = 0x5C7A_7C4B_0000_0001;
@@ -669,43 +704,61 @@ fn combo_mix(acc: u64, v: u64) -> u64 {
     (acc ^ v).wrapping_mul(0x0100_0000_0000_b711)
 }
 
-/// 组合键与草稿键：布局哈希 + 按槽号升序的各槽 (缓冲名, 偏移 + 实例 base 移位)。
-fn combo_keys(p: &RenderPass<'_>, base: u32) -> (u64, u64) {
-    let lay = layout_hash(&p._vertex);
-    let mut per: [Option<(u64, u64)>; 16] = [None; 16];
-    for (slot, name, o) in p._vbinds.iter() {
-        let s = *slot as usize;
-        if s >= per.len() {
-            continue;
-        }
-        let shift: u64 = match p._vertex.get(s) {
-            Some(l) if matches!(l.step_mode, crate::types::VertexStepMode::Instance) => {
-                base as u64 * l.array_stride as u64
-            }
-            _ => 0,
-        };
-        per[s] = Some((name.0, o.wrapping_add(shift)));
-    }
-    let mut k = lay;
-    for (s, v) in per.iter().enumerate() {
-        if let Some((n, off)) = *v {
-            k = combo_mix(k, s as u64);
-            k = combo_mix(k, n);
-            k = combo_mix(k, off);
-        }
-    }
-    (k, combo_mix(lay, COMBO_SCRATCH_SALT))
+/// 组合键、草稿键、实例槽签名。
+/// 静态槽（buffer, offset）入组合键；实例槽（slot, buffer, offset+base×stride）只入实例签名。
+/// 这样同一批实例换 base/换实例切片只重下实例槽 pointer，静态槽零下发，也不会制造海量组合。
+fn combo_keys(p: &RenderPass<'_>, base: u32) -> (u64, u64, u64, u32) {
+    combo_key_of(&p._vertex, &p._vbinds, base)
 }
 
-/// 超限回收：按 LRU 淘汰非草稿组合（返回被淘汰键，供 GL 侧真删）。
+/// 组合键纯计算（测试可直调）：返回 (静态组合键, 草稿键, 实例槽签名)。
+fn combo_key_of(
+    layouts: &[VertexLayout],
+    vbinds: &[(u32, crate::objects::GlHandle, u64)],
+    base: u32,
+) -> (u64, u64, u64, u32) {
+    let lay = layout_hash(layouts);
+    let mut k = lay;
+    let mut inst = 0u64;
+    let mut mask = 0u32;
+    for (slot, name, o) in vbinds.iter() {
+        let s = *slot as usize;
+        if s >= 16 {
+            continue;
+        }
+        // 只收当前管线布局内的槽：跨管线残留的 _vbinds 槽不属于本组合（旧形把它混进键，
+        // 交错管线时同一绘制因上一个管线的残留缓冲而换键=无谓未命中）。
+        let Some(l) = layouts.get(s) else {
+            continue;
+        };
+        if matches!(l.step_mode, crate::types::VertexStepMode::Instance) {
+            let shift = base as u64 * l.array_stride as u64;
+            mask |= 1 << s;
+            inst = combo_mix(inst, s as u64);
+            inst = combo_mix(inst, name.0);
+            inst = combo_mix(inst, o.wrapping_add(shift));
+        } else {
+            k = combo_mix(k, s as u64);
+            k = combo_mix(k, name.0);
+            k = combo_mix(k, *o);
+        }
+    }
+    (k, combo_mix(lay, COMBO_SCRATCH_SALT), inst, mask)
+}
+
+/// 超限回收：仅在硬上限按 LRU 淘汰非草稿组合（返回被淘汰键，供 GL 侧真删）。
+/// 未到硬上限时由 combo_pick 扩容，不做逐帧淘汰——移动端一帧批次数常远超起始容量。
 fn combo_maintain() -> Vec<u64> {
-    let mut t = COMBO.lock().unwrap_or_else(|e| e.into_inner());
-    // 草稿键不计入容量（旧形 t.len() 把草稿算进去→草稿越来越多、可用容量被永久蚕食）。
-    let mut live = t.values().filter(|s| !s.scratch).count();
-    if live < COMBO_CAP {
+    let limit = COMBO_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    if COMBO_LIVE.load(std::sync::atomic::Ordering::Relaxed) < limit {
         return Vec::new();
     }
+    if limit < COMBO_CAP_MAX {
+        return Vec::new();
+    }
+    let mut t = COMBO.lock().unwrap_or_else(|e| e.into_inner());
     let fr = crate::state_inner::frame_no();
+    let target = limit - limit / 8;
     let mut cand: Vec<(u64, u64)> = t
         .iter()
         .filter(|(_, s)| !s.scratch && s.last_frame != fr)
@@ -714,42 +767,63 @@ fn combo_maintain() -> Vec<u64> {
     cand.sort_by_key(|x| x.1);
     let mut out: Vec<u64> = Vec::new();
     for (k, _) in cand {
-        if live <= COMBO_TARGET {
+        if COMBO_LIVE.load(std::sync::atomic::Ordering::Relaxed) <= target {
             break;
         }
-        t.remove(&k);
-        live -= 1;
-        out.push(k);
+        if t.remove(&k).is_some() {
+            COMBO_LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            out.push(k);
+        }
     }
     out
 }
 
-/// 取键：已登记=复用；未满=登记新组合；超限=草稿键（返回是否草稿）。
+/// 取键：已登记=复用；未满=登记新组合；未到硬上限=扩容登记；硬上限满=草稿键。
 fn combo_pick(full: u64, scratch: u64) -> (u64, bool) {
-    let tick = COMBO_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering;
+    let tick = COMBO_TICK.fetch_add(1, Ordering::Relaxed);
     let fr = crate::state_inner::frame_no();
+    COMBO_DRAWS.fetch_add(1, Ordering::Relaxed);
     let mut t = COMBO.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = t.get_mut(&full) {
         s.last = tick;
         s.last_frame = fr;
+        COMBO_HIT.fetch_add(1, Ordering::Relaxed);
         return (full, false);
     }
-    let live = t.values().filter(|s| !s.scratch).count();
-    if live < COMBO_CAP {
+    let mut limit = COMBO_LIMIT.load(Ordering::Relaxed);
+    let live = COMBO_LIVE.load(Ordering::Relaxed);
+    if live >= limit && limit < COMBO_CAP_MAX {
+        let grown = (limit * 2).min(COMBO_CAP_MAX);
+        COMBO_LIMIT.store(grown, Ordering::Relaxed);
+        log::warn!(
+            "draw: 组合 VAO 上限扩容 {limit}->{grown}（live={live}，按需扩容避免草稿重整备）"
+        );
+        limit = grown;
+    }
+    if COMBO_LIVE.load(Ordering::Relaxed) < limit {
         t.insert(
             full,
             ComboState {
                 settled: false,
+                sig: 0,
+                inst_sig: 0,
+                inst_mask: 0,
                 elem: None,
                 last: tick,
                 last_frame: fr,
                 scratch: false,
             },
         );
+        COMBO_LIVE.fetch_add(1, Ordering::Relaxed);
+        COMBO_NEW.fetch_add(1, Ordering::Relaxed);
         return (full, false);
     }
     let s = t.entry(scratch).or_insert(ComboState {
         settled: false,
+        sig: 0,
+        inst_sig: 0,
+        inst_mask: 0,
         elem: None,
         last: tick,
         last_frame: fr,
@@ -757,13 +831,47 @@ fn combo_pick(full: u64, scratch: u64) -> (u64, bool) {
     });
     s.last = tick;
     s.last_frame = fr;
-    // 表满降级路径可能每 draw 走到：同帧只登记一次，避免日志面把帧率拖垮。
+    COMBO_SCRATCH.fetch_add(1, Ordering::Relaxed);
+    // 硬上限降级路径可能每 draw 走到：同帧只登记一次，避免日志面把帧率拖垮。
     static WARN_FRAME: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(u32::MAX);
-    if WARN_FRAME.swap(fr, std::sync::atomic::Ordering::Relaxed) != fr {
-        log::warn!("draw: 组合 VAO 表满（cap={COMBO_CAP}）转草稿 key={full:#x}");
+    if WARN_FRAME.swap(fr, Ordering::Relaxed) != fr {
+        log::warn!(
+            "draw: 组合 VAO 硬上限满（limit={limit} live={}）转草稿 key={full:#x}",
+            COMBO_LIVE.load(Ordering::Relaxed)
+        );
     }
     (scratch, true)
+}
+
+/// 帧末组合观测：草稿降级每帧汇一；整备多于命中=键在帧间漂移（如实例 base 逐帧变），
+/// 每 120 帧汇一；正常稳态（hit≈draws、setup≈0）静默。
+pub(crate) fn combo_frame_end() {
+    use std::sync::atomic::Ordering;
+    let draws = COMBO_DRAWS.swap(0, Ordering::Relaxed);
+    let hit = COMBO_HIT.swap(0, Ordering::Relaxed);
+    let new = COMBO_NEW.swap(0, Ordering::Relaxed);
+    let setup = COMBO_SETUP.swap(0, Ordering::Relaxed);
+    let scratch = COMBO_SCRATCH.swap(0, Ordering::Relaxed);
+    if draws == 0 {
+        return;
+    }
+    let fr = crate::state_inner::frame_no();
+    let churn = setup > hit;
+    if scratch == 0 && !(churn && fr % 120 == 0) {
+        return;
+    }
+    let last = COMBO_REPORT_FRAME.load(Ordering::Relaxed);
+    let due = last == u32::MAX || fr.wrapping_sub(last) >= 120;
+    if scratch > 0 && !due {
+        return;
+    }
+    COMBO_REPORT_FRAME.store(fr, Ordering::Relaxed);
+    log::warn!(
+        "draw: combo frame draws={draws} hit={hit} new={new} setup={setup} scratch={scratch} live={} limit={}",
+        COMBO_LIVE.load(Ordering::Relaxed),
+        COMBO_LIMIT.load(Ordering::Relaxed)
+    );
 }
 
 /// 取组合 VAO 句柄：Vao 域驻留，ensure/release 成对（行不死、句柄跨帧稳定）。
@@ -777,43 +885,167 @@ fn combo_acquire(p: &RenderPass<'_>, key: u64) -> crate::objects::GlHandle {
     h
 }
 
+/// 当前上下文是否可用 ES3.1 顶点属性绑定（glBindVertexBuffer/glVertexAttribFormat）。
+/// WebGL2 固定 ES3.0；桌面走旧路径，只有 ES>=3.1 才启用。
+fn vao_bind_api(gl: &glow::Context) -> bool {
+    static API: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *API.get_or_init(|| {
+        let v = gl.version();
+        let on = v.is_embedded && (v.major, v.minor) >= (3, 1);
+        if on {
+            log::warn!(
+                "draw: ES 顶点绑定路径启用 version={}.{}（实例重指改为 glBindVertexBuffer）",
+                v.major,
+                v.minor
+            );
+        }
+        on
+    })
+}
+
+/// ES3.1 绑定式单槽：bind_vertex_buffer 一次，属性格式/绑定只在该 VAO 首次整备。
+/// full=false 时只改绑定缓冲与偏移（实例 base 变化的主路径）。
+unsafe fn combo_slot_bind(
+    gl: &glow::Context,
+    slot: u32,
+    lay: &VertexLayout,
+    bname: u64,
+    o: u64,
+    base: u32,
+    full: bool,
+) {
+    let inst = matches!(lay.step_mode, crate::types::VertexStepMode::Instance);
+    let shift: u64 = if inst {
+        base as u64 * lay.array_stride
+    } else {
+        0
+    };
+    gl.bind_vertex_buffer(
+        slot,
+        Some(crate::gid::buffer_from(bname)),
+        o.wrapping_add(shift) as i32,
+        lay.array_stride as i32,
+    );
+    if full {
+        for a in lay.attributes.iter() {
+            let (n, ty, norm, integer) = vtx_fmt(a.format);
+            if integer {
+                gl.vertex_attrib_format_i32(a.shader_location, n, ty, a.offset as u32);
+            } else {
+                gl.vertex_attrib_format_f32(
+                    a.shader_location,
+                    n,
+                    ty,
+                    norm,
+                    a.offset as u32,
+                );
+            }
+            gl.vertex_attrib_binding(a.shader_location, slot);
+            gl.enable_vertex_attrib_array(a.shader_location);
+        }
+        gl.vertex_binding_divisor(slot, if inst { INSTANCE_DIVISOR } else { 0 });
+    }
+}
+
+/// 单槽属性下发：绑 ARRAY_BUFFER，按实例 base 烘偏移后写指针；full=同时 enable/divisor。
+unsafe fn combo_slot(
+    gl: &glow::Context,
+    lay: &VertexLayout,
+    bname: u64,
+    o: u64,
+    base: u32,
+    full: bool,
+) {
+    gl.bind_buffer(GL_ARRAY_BUFFER, Some(crate::gid::buffer_from(bname)));
+    let inst = matches!(lay.step_mode, crate::types::VertexStepMode::Instance);
+    let shift: u64 = if inst {
+        base as u64 * lay.array_stride as u64
+    } else {
+        0
+    };
+    for a in lay.attributes.iter() {
+        let (n, ty, norm, integer) = vtx_fmt(a.format);
+        let off = o.wrapping_add(shift).wrapping_add(a.offset as u64) as i32;
+        if integer {
+            gl.vertex_attrib_pointer_i32(a.shader_location, n, ty, lay.array_stride as i32, off);
+        } else {
+            gl.vertex_attrib_pointer_f32(
+                a.shader_location,
+                n,
+                ty,
+                norm,
+                lay.array_stride as i32,
+                off,
+            );
+        }
+        if full {
+            gl.enable_vertex_attrib_array(a.shader_location);
+            if inst {
+                gl.vertex_attrib_divisor(a.shader_location, INSTANCE_DIVISOR);
+            }
+        }
+    }
+}
+
+/// 关闭布局内全部属性槽（草稿 VAO 换组合前清旧使能，防上一条组合的残留属性）。
+unsafe fn combo_clear_attribs(gl: &glow::Context, layouts: &[VertexLayout]) {
+    for lay in layouts.iter() {
+        for a in lay.attributes.iter() {
+            gl.disable_vertex_attrib_array(a.shader_location);
+        }
+    }
+}
+
 /// 一次性整备：把各顶点槽的属性指针/enable/divisor 写进当前绑定的 VAO。
 unsafe fn combo_setup(
     gl: &glow::Context,
     layouts: &[VertexLayout],
     vbinds: &[(u32, crate::objects::GlHandle, u64)],
     base: u32,
+    bind_api: bool,
 ) {
     for (slot, bname, o) in vbinds.iter() {
         let Some(lay) = layouts.get(*slot as usize) else {
             continue;
         };
-        gl.bind_buffer(GL_ARRAY_BUFFER, Some(crate::gid::buffer_from(bname.0)));
-        let inst = matches!(lay.step_mode, crate::types::VertexStepMode::Instance);
-        let shift: u64 = if inst {
-            base as u64 * lay.array_stride as u64
+        if bind_api {
+            combo_slot_bind(gl, *slot, lay, bname.0, *o, base, true);
         } else {
-            0
+            combo_slot(gl, lay, bname.0, *o, base, true);
+        }
+    }
+}
+
+/// 静态组合不变、实例绑定变：只重下实例槽，静态槽保持。
+/// 槽集合未变=仅 pointer；集合增删=先关全部实例槽再按当前 vbinds 重开/重指（清旧使能）。
+unsafe fn combo_rebind_instances(
+    gl: &glow::Context,
+    layouts: &[VertexLayout],
+    vbinds: &[(u32, crate::objects::GlHandle, u64)],
+    base: u32,
+    mask_changed: bool,
+    bind_api: bool,
+) {
+    if mask_changed {
+        for lay in layouts.iter() {
+            if matches!(lay.step_mode, crate::types::VertexStepMode::Instance) {
+                for a in lay.attributes.iter() {
+                    gl.disable_vertex_attrib_array(a.shader_location);
+                }
+            }
+        }
+    }
+    for (slot, bname, o) in vbinds.iter() {
+        let Some(lay) = layouts.get(*slot as usize) else {
+            continue;
         };
-        for a in lay.attributes.iter() {
-            let (n, ty, norm, integer) = vtx_fmt(a.format);
-            let off = o.wrapping_add(shift).wrapping_add(a.offset as u64) as i32;
-            if integer {
-                gl.vertex_attrib_pointer_i32(a.shader_location, n, ty, lay.array_stride as i32, off);
-            } else {
-                gl.vertex_attrib_pointer_f32(
-                    a.shader_location,
-                    n,
-                    ty,
-                    norm,
-                    lay.array_stride as i32,
-                    off,
-                );
-            }
-            gl.enable_vertex_attrib_array(a.shader_location);
-            if inst {
-                gl.vertex_attrib_divisor(a.shader_location, INSTANCE_DIVISOR);
-            }
+        if !matches!(lay.step_mode, crate::types::VertexStepMode::Instance) {
+            continue;
+        }
+        if bind_api {
+            combo_slot_bind(gl, *slot, lay, bname.0, *o, base, mask_changed);
+        } else {
+            combo_slot(gl, lay, bname.0, *o, base, mask_changed);
         }
     }
 }
@@ -830,32 +1062,68 @@ fn combo_bind(p: &RenderPass<'_>, m: &mut StateMirror, base: u32, gl: &glow::Con
         // 被淘汰对象可能正是当前绑定——镜像归零，下方 set_vao 必重绑。
         m.vao = None;
     }
-    let (full, scratch_key) = combo_keys(p, base);
+    let bind_api = vao_bind_api(gl);
+    let (full, scratch_key, inst_sig, inst_mask) = combo_keys(p, base);
     let (key, scratch) = combo_pick(full, scratch_key);
     let handle = combo_acquire(p, key);
     state_inner::set_vao(m, Some(handle));
-    let (settled, elem_same) = {
+    let (settled, sig, last_inst, last_mask, elem_same) = {
         let t = COMBO.lock().unwrap_or_else(|e| e.into_inner());
         match t.get(&key) {
-            Some(s) => (s.settled, s.elem.is_some() && s.elem == p._index_ibo.map(|g| g.0)),
-            None => (false, false),
+            Some(s) => (
+                s.settled,
+                s.sig,
+                s.inst_sig,
+                s.inst_mask,
+                s.elem.is_some() && s.elem == p._index_ibo.map(|g| g.0),
+            ),
+            None => (false, 0, 0, 0, false),
         }
     };
-    let setup_now = !settled;
+    // 静态签名变=换组合（草稿 VAO 被别的组合用过）→全量整备；
+    // 静态签名同、实例签名变（base/实例切片/实例缓冲）→只重下实例槽。
+    let setup_now = !settled || sig != full;
+    let inst_diff = !setup_now && (last_inst != inst_sig || last_mask != inst_mask);
+    let inst_mask_diff = last_mask != inst_mask;
     let need_elem = p._index_ibo.is_some() && !elem_same;
-    if setup_now || need_elem {
+    if setup_now || inst_diff || need_elem {
+        if setup_now {
+            COMBO_SETUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         unsafe {
             if setup_now {
-                combo_setup(gl, &p._vertex, &p._vbinds, base);
+                if scratch {
+                    combo_clear_attribs(gl, &p._vertex);
+                }
+                combo_setup(gl, &p._vertex, &p._vbinds, base, bind_api);
+            } else if inst_diff {
+                combo_rebind_instances(
+                    gl,
+                    &p._vertex,
+                    &p._vbinds,
+                    base,
+                    inst_mask_diff,
+                    bind_api,
+                );
             }
-            if let Some(ibo) = p._index_ibo {
-                gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, Some(crate::gid::buffer_from(ibo.0)));
+            if need_elem {
+                if let Some(ibo) = p._index_ibo {
+                    gl.bind_buffer(
+                        GL_ELEMENT_ARRAY_BUFFER,
+                        Some(crate::gid::buffer_from(ibo.0)),
+                    );
+                }
             }
         }
         let mut t = COMBO.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = t.get_mut(&key) {
-            if setup_now && !scratch {
+            if setup_now {
                 s.settled = true;
+                s.sig = full;
+            }
+            if setup_now || inst_diff {
+                s.inst_sig = inst_sig;
+                s.inst_mask = inst_mask;
             }
             s.elem = p._index_ibo.map(|g| g.0);
         }
@@ -866,6 +1134,7 @@ fn combo_bind(p: &RenderPass<'_>, m: &mut StateMirror, base: u32, gl: &glow::Con
 #[inline]
 pub(crate) fn combo_forget() {
     COMBO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    COMBO_LIVE.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn exec_set_vertex(p: &mut RenderPass<'_>, i: u32, sl: &crate::entry::BufferSlice<'_>) {
@@ -1049,6 +1318,8 @@ pub(crate) fn exec_draw_idx(
 
 // 设计预期：store 动作落定（Store/Discard）；释放编码器单通道守卫（此后绑定资源方可销毁）。
 pub(crate) fn exec_end_impl(p: &mut RenderPass<'_>) {
+    // 整通道结束守卫：正常路径在函数末归还上下文，panic 路径随 Drop 归还。
+    let _release = crate::context_inner::PassRelease::new();
     crate::state_inner::check_err("end_pass");
     // MSAA resolve 中转：当前持行（多重采样面）readPixels=驱动滤波采样聚合（等价 resolve，
     // 登记差异：上游 blit 精确多采样解析、此处像素滤波——uniform-clear 场景同色），
@@ -1380,6 +1651,97 @@ pub(crate) fn set_push_impl(_p: &mut RenderPass<'_>, _offset: u32, _data: &[u8])
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// 组合键分层：静态槽（buffer/offset）只进组合键，实例槽（含 base/offset）只进实例签名。
+    /// 同静态组合换实例 base/切片=同键不同实例签名；静态槽变化才换组合键。
+    #[test]
+    fn combo_key_separates_static_and_instance_bindings() {
+        use crate::objects::GlHandle;
+        use crate::types::{VertexAttribute, VertexFormat, VertexStepMode};
+        let layouts = vec![
+            VertexLayout {
+                array_stride: 12,
+                step_mode: VertexStepMode::Vertex,
+                attributes: vec![VertexAttribute {
+                    format: VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            },
+            VertexLayout {
+                array_stride: 16,
+                step_mode: VertexStepMode::Instance,
+                attributes: vec![VertexAttribute {
+                    format: VertexFormat::Float32x4,
+                    offset: 0,
+                    shader_location: 1,
+                }],
+            },
+        ];
+        let vb = vec![(0u32, GlHandle(10), 0u64), (1u32, GlHandle(20), 0u64)];
+        let (k0, _, i0, m0) = combo_key_of(&layouts, &vb, 0);
+        let (k1, _, i1, m1) = combo_key_of(&layouts, &vb, 3);
+        assert_eq!(k0, k1, "实例 base 不应改组合键");
+        assert_ne!(i0, i1, "实例 base 应改实例签名");
+        assert_eq!(m0, 1 << 1, "实例槽集合掩码");
+        assert_eq!(m0, m1, "base 不应改实例槽集合");
+
+        let mut vb_static = vb.clone();
+        vb_static[0].2 = 24;
+        let (k2, _, i2, m2) = combo_key_of(&layouts, &vb_static, 0);
+        assert_ne!(k0, k2, "静态槽偏移应改组合键");
+        assert_eq!(i0, i2, "静态槽偏移不应改实例签名");
+        assert_eq!(m0, m2, "静态槽偏移不应改实例槽集合");
+
+        let mut vb_inst = vb.clone();
+        vb_inst[1].2 = 32;
+        let (k3, _, i3, m3) = combo_key_of(&layouts, &vb_inst, 0);
+        assert_eq!(k0, k3, "实例槽偏移不应改组合键");
+        assert_ne!(i0, i3, "实例槽偏移应改实例签名");
+        assert_eq!(m0, m3, "实例槽偏移不应改实例槽集合");
+    }
+
+    /// 组合缓存容量策略：256 起按需翻倍，300 唯一组合全部登记（无草稿），
+    /// 命中不增容量；超过硬上限后新组合落草稿键，整表清理后计数归零。
+    #[test]
+    fn combo_pick_expands_then_degrades_to_scratch() {
+        use std::sync::atomic::Ordering;
+        combo_forget();
+        COMBO_LIMIT.store(COMBO_CAP_MIN, Ordering::Relaxed);
+        let scratch = u64::MAX - 1;
+        for i in 0..300u64 {
+            let (k, s) = combo_pick(i, scratch);
+            assert_eq!(k, i);
+            assert!(!s);
+        }
+        assert_eq!(COMBO_LIVE.load(Ordering::Relaxed), 300);
+        assert_eq!(COMBO_LIMIT.load(Ordering::Relaxed), 512);
+        for i in 0..300u64 {
+            let (k, s) = combo_pick(i, scratch);
+            assert_eq!(k, i);
+            assert!(!s);
+        }
+        for i in 300..(COMBO_CAP_MAX as u64 + 10) {
+            combo_pick(i, scratch);
+        }
+        assert_eq!(COMBO_LIMIT.load(Ordering::Relaxed), COMBO_CAP_MAX);
+        assert_eq!(COMBO_LIVE.load(Ordering::Relaxed), COMBO_CAP_MAX);
+        let (k, s) = combo_pick(0xDEAD_BEEF, scratch);
+        assert_eq!(k, scratch);
+        assert!(s);
+        combo_forget();
+        assert_eq!(COMBO_LIVE.load(Ordering::Relaxed), 0);
+        COMBO_LIMIT.store(COMBO_CAP_MIN, Ordering::Relaxed);
+        for c in [
+            &COMBO_DRAWS,
+            &COMBO_HIT,
+            &COMBO_NEW,
+            &COMBO_SCRATCH,
+            &COMBO_SETUP,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
 
     /// 离屏 RTT 全链验收：色+深双附件 clear 落宿主→同配置键复用读回比对→释放重建→
     /// 深度族误挂色槽负断言。真实 GL 面（attach→probe 序与 B10 用例同法）。

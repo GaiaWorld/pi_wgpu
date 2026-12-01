@@ -2,6 +2,7 @@
 //! objects 芯 · GL 对象句柄层：一对一直建与四类可复用缓存。契约权威文本住壳面注释。
 //! 计数真相=本芯全局驻留表（键→在途引用数，单设备合同下与附着同寿命）；缓存表行持物理名模板，
 //! 零计数行=已删待重建位（ensure 命中换新名覆写；GL 名可回收，保守换代不复用死名）。
+//! 一对一资源末引用 Drop 只入延迟删除队列；真正 glDelete* 由渲染线程清账点执行。
 //! Lost 世代失配后的 release 由 invalidate_generations 显式清场兜底（只改记账、不触驱动）。
 
 use std::sync::atomic::Ordering;
@@ -23,6 +24,19 @@ use pi_share::{Share, ShareU32, ShareU64};
 /// 复用在途计数真相表（键→持有者数）。仅经 bump/drop_count 访问，禁止旁路手改（成对合同）。
 static REFCOUNTS: Lazy<Mutex<XHashMap<ReuseKey, u32>>> =
     Lazy::new(|| Mutex::new(XHashMap::default()));
+
+/// 延迟删除项：任意线程 Drop 只入队，渲染线程统一删驱动对象。
+struct DeadGpu {
+    /// 直建域（缓冲/纹理/采样器）。
+    kind: DirectKind,
+    /// 驱动名。
+    name: GlHandle,
+    /// 入队时附着代号；清账时换代则跳过（旧上下文名字已失效）。
+    generation: u32,
+}
+
+/// 待删驱动对象队列：Drop 路径只做短锁入队，绝不在此调 GL。
+static DEAD_GPU: Lazy<Mutex<Vec<DeadGpu>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// 增计数并返回新值（键首次出现=1）。不触驱动。
 fn bump(key: ReuseKey) -> u32 {
@@ -235,36 +249,60 @@ pub(crate) fn release_reuse_impl(item: &Reusable) {
 pub(crate) fn mark_dead_impl(h: &DirectHandle) {
     let raw = h.inner.handle.swap(0, Ordering::SeqCst);
     if raw != 0 {
-        let name = GlHandle(raw);
-        delete_direct(h.inner.kind, name);
+        enqueue_direct(h.inner.kind, GlHandle(raw), h.inner.generation);
     }
 }
 
-// 末引用析构入口（Drop for DirectHandleState）：与显式 mark_dead 同语义（先置 None 防重入，再删+登记）。
+// 末引用析构入口（Drop for DirectHandleState）：与显式 mark_dead 同语义（先置 None 防重入，再入延迟删除队列）。
 pub(crate) fn drop_impl(s: &mut DirectHandleState) {
     let raw = s.handle.swap(0, Ordering::SeqCst);
     if raw != 0 {
-        let name = GlHandle(raw);
-        delete_direct(s.kind, name);
+        enqueue_direct(s.kind, GlHandle(raw), s.generation);
     }
 }
 
-/// 直建资源物理删除 + 死名登记（mark_dead 与末引用析构共用）。
-fn delete_direct(kind: DirectKind, name: GlHandle) {
-    with_gl(|gl| {
-        unsafe {
-            match kind {
-                DirectKind::Buffer => gl.delete_buffer(crate::gid::buffer_from(name.0)),
-                DirectKind::Texture => {
-                    crate::state_inner::churn_add(2);
-                    crate::draw_inner::row_att_drop_tex(name.0);
-                    gl.delete_texture(crate::gid::texture_from(name.0))
-                }
-                DirectKind::Sampler => gl.delete_sampler(crate::gid::sampler_from(name.0)),
-            }
-        };
-    });
+/// 入延迟删除队列：只做记账/短锁，不调 GL；真正删除由渲染线程 drain_dead 执行。
+fn enqueue_direct(kind: DirectKind, name: GlHandle, generation: u32) {
+    if matches!(kind, DirectKind::Texture) {
+        crate::state_inner::churn_add(2);
+        crate::draw_inner::row_att_drop_tex(name.0);
+    }
     note_removed(kind_num_direct(kind), name.0);
+    DEAD_GPU
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(DeadGpu {
+            kind,
+            name,
+            generation,
+        });
+}
+
+/// 渲染线程清账：批量取队列，换代项跳过，同代项统一 glDelete*。
+/// 只允许在渲染 owner 线程的换帧/帧边界调用；worker 线程不得调用。
+pub(crate) fn drain_dead() {
+    let batch = {
+        let mut q = DEAD_GPU.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *q)
+    };
+    let cur = generation_now();
+    with_gl(|gl| unsafe {
+        for d in batch {
+            if d.generation == cur {
+                match d.kind {
+                    DirectKind::Buffer => gl.delete_buffer(crate::gid::buffer_from(d.name.0)),
+                    DirectKind::Texture => gl.delete_texture(crate::gid::texture_from(d.name.0)),
+                    DirectKind::Sampler => gl.delete_sampler(crate::gid::sampler_from(d.name.0)),
+                }
+            }
+            if matches!(d.kind, DirectKind::Texture) {
+                crate::state_inner::note_texture_deleted(d.generation, d.name.0);
+            }
+        }
+    });
 }
 
 // 1. 只改记账、不调驱动（上下文已丢，删除无意义）：缓存全项名置空、计数归零；驻留计数表清空。
@@ -283,6 +321,7 @@ pub(crate) fn invalidate_impl(c: &mut HandleCache, s: &mut StateMirror) {
     crate::draw_inner::row_att_forget();
     crate::draw_inner::combo_forget();
     crate::state_inner::clear_removed();
+    crate::state_inner::clear_texture_stats();
     crate::state_inner::reset_all(s);
 }
 

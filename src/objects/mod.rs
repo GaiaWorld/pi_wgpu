@@ -20,14 +20,15 @@ pub(crate) enum DirectKind {
     Sampler,
 }
 /// 一对一资源句柄（缓冲/纹理/采样器）。不变量：活态⟺generation 与当前附着代号一致；
-/// **共享计数**（Share，对齐 pi_render 的 Share/Arc 强引用）：Clone 共享同一驱动名，末引用 Drop 才删——
-/// 绑定组与用户可双持，互不删对方；死亡即删驱动对象并登记死名（state 芯驻留，下次 flush 前作废镜像=强发）。 @internal
+/// **共享计数**（Share，对齐 pi_render 的 Share/Arc 强引用）：Clone 共享同一驱动名，末引用 Drop 才入延迟删除队列——
+/// 绑定组与用户可双持，互不删对方；死亡即登记死名（state 芯驻留，下次 flush 前作废镜像=强发），
+/// 驱动对象由渲染线程在下一次清账点统一删除。 @internal
 #[derive(Debug, Clone)]
 pub(crate) struct DirectHandle {
     /// 共享内芯（名字/代号/域）。
     pub(crate) inner: Share<DirectHandleState>,
 }
-/// 共享句柄可变内芯：末引用析构=按域删驱动对象+死名登记（防重入：先 take 名置 None）。 @internal
+/// 共享句柄可变内芯：末引用析构=按域入延迟删除队列+死名登记（防重入：先 take 名置 None）。 @internal
 #[derive(Debug)]
 pub(crate) struct DirectHandleState {
     /// 资源域：删除入口按此分派（buffer/texture/sampler 三路 glDelete*）。
@@ -59,8 +60,8 @@ impl DirectHandle {
             }),
         }
     }
-    /// 置死并物理删除：先置空句柄名防重入，再即调驱动删除（本库无延迟删除队列、无等待 GC），
-    /// 并把（域,名）登记进 state 芯死名表——镜像对已删名不谎报持有，下次 flush 强制重下发后销记。
+    /// 置死并入延迟删除队列：先置空句柄名防重入，再登记（域,名）与待删驱动名；
+    /// 驱动删除由渲染线程下一次 drain 统一执行——镜像对已删名不谎报持有，下次 flush 强制重下发后销记。
     /// 注意（共享计数）：对任一 clone 调本方法=连坐删除（对全部持有者生效），仅适用单持有/整面失效；常规死亡走末引用 Drop。 @internal
     #[inline]
     pub(crate) fn mark_dead(&self) {
