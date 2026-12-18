@@ -54,6 +54,12 @@ fn bare_device() -> crate::entry::Device {
             cache: std::sync::Mutex::new(crate::objects::HandleCache::default()),
             slots: std::sync::Mutex::new(crate::binds::SlotTable::default()),
             error_state: std::sync::Mutex::new(crate::error_inner::ErrorState::default()),
+            _caps: crate::caps::Caps {
+                _gl_version: (3, 0),
+                _qualcomm: false,
+                _ios18: false,
+                _ext_family: 0,
+            },
         }),
     }
 }

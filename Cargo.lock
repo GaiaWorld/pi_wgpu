@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "pi_glow"
-version = "0.13.3"
+version = "0.13.10"
 dependencies = [
  "js-sys",
  "log",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "pi_wgpu"
-version = "0.3.10"
+version = "0.3.12"
 dependencies = [
  "bitflags 2.13.2",
  "getrandom 0.2.17",

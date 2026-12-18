@@ -5,7 +5,7 @@
 
 /// 能力快照（建后即不可变）。不变量：对外可见能力=这份快照的投影；
 /// 特判位集中于此——公开面只读快照，不各自查扩展字符串。 @internal
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Caps {
     /// GL/GLES 核心版本对（主, 次）；形态区分（ES/桌面）走 _ext_family 标记位，保持本对为纯版本读数。
     pub(crate) _gl_version: (u32, u32),

@@ -47,6 +47,8 @@ pub(crate) struct DeviceInner {
     pub(crate) slots: ShareMutex<crate::binds::SlotTable>,
     /// 错误通道态（scope 栈 + 未捕获回调；形= 上游 Device 错误作用域面）。
     pub(crate) error_state: ShareMutex<crate::error_inner::ErrorState>,
+    /// 创建设备时从适配器复制的不可变能力快照（查询面纯读，不进 with_gl）。
+    pub(crate) _caps: crate::caps::Caps,
 }
 /// 设备句柄：持共享内芯（镜像/缓存/槽表），可被命令编码器克隆共享。
 /// 引用链为 Share（被否方案：Rc——违反单线程合同）。 @public

@@ -261,6 +261,7 @@ pub(crate) fn request_device_impl(
             cache: ShareMutex::new(HandleCache::default()),
             slots: ShareMutex::new(SlotTable::default()),
             error_state: ShareMutex::new(crate::error_inner::ErrorState::default()),
+            _caps: a._caps,
         }),
     };
     let q = Queue {
@@ -1374,13 +1375,13 @@ pub(crate) fn create_encoder_impl(d: &Device, _c: &CommandEncoderDescriptor<'_>)
     }
 }
 
-/// 能力查询。登记差异：DeviceInner 未存创建时快照，此处现探（单适配器、建后未重探时等价创建快照）。
-pub(crate) fn device_features(_d: &Device) -> Features {
-    caps::fill_features(&caps::probe())
+/// 能力查询：读创建时能力快照，纯查不失败、不触 GL（无线程冲突）。
+pub(crate) fn device_features(d: &Device) -> Features {
+    caps::fill_features(&d._inner._caps)
 }
-/// 上限查询。登记差异同 device_features。
-pub(crate) fn device_limits(_d: &Device) -> Limits {
-    limits_of(&caps::probe())
+/// 上限查询：读创建时能力快照，纯查不失败、不触 GL（无线程冲突）。
+pub(crate) fn device_limits(d: &Device) -> Limits {
+    limits_of(&d._inner._caps)
 }
 
 pub(crate) fn device_reset_state(d: &Device) {
@@ -1924,6 +1925,12 @@ pub(crate) mod tests {
             cache: std::sync::Mutex::new(crate::objects::HandleCache::default()),
             slots: std::sync::Mutex::new(crate::binds::SlotTable::default()),
             error_state: std::sync::Mutex::new(crate::error_inner::ErrorState::default()),
+            _caps: crate::caps::Caps {
+                _gl_version: (3, 0),
+                _qualcomm: false,
+                _ios18: false,
+                _ext_family: 0,
+            },
         };
         let dev = crate::entry::Device {
             _inner: pi_share::Share::new(di),
@@ -2108,6 +2115,12 @@ pub(crate) mod tests {
             cache: std::sync::Mutex::new(crate::objects::HandleCache::default()),
             slots: std::sync::Mutex::new(crate::binds::SlotTable::default()),
             error_state: std::sync::Mutex::new(crate::error_inner::ErrorState::default()),
+            _caps: crate::caps::Caps {
+                _gl_version: (3, 0),
+                _qualcomm: false,
+                _ios18: false,
+                _ext_family: 0,
+            },
         };
         let dev = crate::entry::Device {
             _inner: pi_share::Share::new(di),

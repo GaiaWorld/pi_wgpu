@@ -932,6 +932,7 @@ pub(crate) mod tests {
             cache: std::sync::Mutex::new(crate::objects::HandleCache::default()),
             slots: std::sync::Mutex::new(crate::binds::SlotTable::default()),
             error_state: std::sync::Mutex::new(crate::error_inner::ErrorState::default()),
+            _caps,
         };
         let dev = crate::entry::Device {
             _inner: pi_share::Share::new(di),
